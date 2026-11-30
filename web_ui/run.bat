@@ -47,13 +47,11 @@ if errorlevel 1 (
 :: 3. Check / Download FFmpeg
 if not exist "ffmpeg.exe" if not exist "..\ffmpeg.exe" (
     echo [3/6] Downloading FFmpeg for Windows...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-        "$ProgressPreference='SilentlyContinue'; " ^
-        "Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile 'ffmpeg.zip'; " ^
-        "Expand-Archive -Path 'ffmpeg.zip' -DestinationPath 'ffmpeg_tmp' -Force; " ^
-        "$exe = Get-ChildItem -Path 'ffmpeg_tmp' -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1; " ^
-        "if ($exe) { Copy-Item $exe.FullName -Destination 'ffmpeg.exe' -Force }"
-    if exist "ffmpeg.zip" del /f /q "ffmpeg.zip"
+    curl -L -s -o ffmpeg.zip "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    if exist "ffmpeg.zip" (
+        python -c "import zipfile, shutil, pathlib; zipfile.ZipFile('ffmpeg.zip').extractall('ffmpeg_tmp'); exes = list(pathlib.Path('ffmpeg_tmp').rglob('ffmpeg.exe')); exes and shutil.copy2(exes[0], 'ffmpeg.exe')"
+        del /f /q "ffmpeg.zip"
+    )
     if exist "ffmpeg_tmp" rmdir /s /q "ffmpeg_tmp"
 ) else (
     echo [3/6] ffmpeg.exe is already present.
@@ -62,22 +60,8 @@ if not exist "ffmpeg.exe" if not exist "..\ffmpeg.exe" (
 :: 4. Check / Download Crunchyroll Downloader
 if not exist "crunchyroll-downloader.exe" if not exist "..\crunchyroll-downloader.exe" (
     echo [4/6] Downloading crunchyroll-downloader.exe...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-        "$ProgressPreference='SilentlyContinue'; " ^
-        "try { " ^
-        "  $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/CuteTenshii/crunchyroll-downloader/releases/latest'; " ^
-        "  $asset = $rel.assets | Where-Object { $_.name -match 'windows|win64|win' -and $_.name -match '\.(exe|zip)$' } | Select-Object -First 1; " ^
-        "  if (-not $asset) { throw 'No Windows asset found' } " ^
-        "  if ($asset.name -match '\.zip$') { " ^
-        "    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile 'cr_dl.zip'; " ^
-        "    Expand-Archive -Path 'cr_dl.zip' -DestinationPath 'cr_tmp' -Force; " ^
-        "    $exe = Get-ChildItem -Path 'cr_tmp' -Filter '*.exe' -Recurse | Select-Object -First 1; " ^
-        "    if ($exe) { Copy-Item $exe.FullName -Destination 'crunchyroll-downloader.exe' -Force } " ^
-        "  } else { " ^
-        "    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile 'crunchyroll-downloader.exe'; " ^
-        "  } " ^
-        "} catch { Write-Host $_ }"
-    if exist "cr_dl.zip" del /f /q "cr_dl.zip"
+    python -c "import json, re, shutil, urllib.request, zipfile, pathlib; req = urllib.request.Request('https://api.github.com/repos/CuteTenshii/crunchyroll-downloader/releases/latest', headers={'User-Agent':'Mozilla/5.0'}); rel = json.loads(urllib.request.urlopen(req, timeout=20).read()); assets = [a for a in rel.get('assets', []) if re.search(r'windows|win64|win', a['name'], re.I) and re.search(r'\.(exe|zip)$', a['name'], re.I)]; url = assets[0]['browser_download_url'] if assets else ''; name = assets[0]['name'] if assets else ''; url and urllib.request.urlretrieve(url, 'cr_asset'); name.lower().endswith('.zip') and (zipfile.ZipFile('cr_asset').extractall('cr_tmp'), shutil.copy2(list(pathlib.Path('cr_tmp').rglob('*.exe'))[0], 'crunchyroll-downloader.exe')) if url else None; (not name.lower().endswith('.zip') and url) and shutil.move('cr_asset', 'crunchyroll-downloader.exe')"
+    if exist "cr_asset" del /f /q "cr_asset"
     if exist "cr_tmp" rmdir /s /q "cr_tmp"
 ) else (
     echo [4/6] crunchyroll-downloader.exe is already present.
@@ -86,9 +70,7 @@ if not exist "crunchyroll-downloader.exe" if not exist "..\crunchyroll-downloade
 :: 5. Check / Download Cloudflared (for accessing RDP web UI from your PC)
 if not exist "cloudflared.exe" (
     echo [5/6] Downloading cloudflared.exe for public tunnel URL...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-        "$ProgressPreference='SilentlyContinue'; " ^
-        "try { Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile 'cloudflared.exe' } catch { Write-Host $_ }"
+    curl -L -s -o cloudflared.exe "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
 ) else (
     echo [5/6] cloudflared.exe is already present.
 )
@@ -131,60 +113,31 @@ if exist "web_config.bat" call "web_config.bat"
 
 echo.
 echo Starting Flask Web Server on port 5000...
-if "%AUTO_START%"=="1" (
-    start "Crunchyroll Web UI" /b cmd /c "python app.py > web_ui.log 2>&1"
-    timeout /t 3 /nobreak >nul
-    if exist "cloudflared.exe" (
-        del /f /q "cloudflared.log" >nul 2>&1
-        start "Cloudflare Tunnel" /b cmd /c "cloudflared.exe tunnel --url http://localhost:5000 --logfile cloudflared.log"
-        powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-            "$cfUrl = $null; " ^
-            "for ($i = 0; $i -lt 12; $i++) { " ^
-            "  Start-Sleep -Seconds 2; " ^
-            "  if (Test-Path 'cloudflared.log') { " ^
-            "    $m = Select-String -Path 'cloudflared.log' -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' | Select-Object -First 1; " ^
-            "    if ($m) { $cfUrl = $m.Matches[0].Value; break } " ^
-            "  } " ^
-            "} " ^
-            "if ($cfUrl) { Write-Host ('Cloudflare URL: ' + $cfUrl) } " ^
-            "if ($env:TELEGRAM_BOT_TOKEN -and $env:TELEGRAM_CHAT_ID -and $cfUrl) { " ^
-            "  $msg = \"Crunchyroll Web UI is Ready!`nCloudflare URL: $cfUrl\"; " ^
-            "  if ($env:TAILSCALE_IP) { $msg += \"`nTailscale URL: http://$($env:TAILSCALE_IP):5000`nRDP: $($env:TAILSCALE_IP) (User: RDP)\" } " ^
-            "  try { Invoke-RestMethod -Uri \"https://api.telegram.org/bot$($env:TELEGRAM_BOT_TOKEN)/sendMessage\" -Method Post -Body @{ chat_id = $env:TELEGRAM_CHAT_ID; text = $msg } | Out-Null; Write-Host 'Sent Cloudflare link to Telegram!' } catch { Write-Warning $_ } " ^
-            "}"
-    )
-    exit /b 0
-)
+if not "%AUTO_START%"=="1" goto :interactive_mode
 
+start "Crunchyroll Web UI" /b cmd /c "python app.py > web_ui.log 2>&1"
+timeout /t 3 /nobreak >nul
+if not exist "cloudflared.exe" exit /b 0
+del /f /q "cloudflared.log" >nul 2>&1
+start "Cloudflare Tunnel" /b cmd /c "cloudflared.exe tunnel --url http://localhost:5000 --logfile cloudflared.log"
+python -c "import os, re, time, urllib.parse, urllib.request; cf=''; [((cf:=re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', open('cloudflared.log', errors='ignore').read()).group(0)) if os.path.exists('cloudflared.log') and re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', open('cloudflared.log', errors='ignore').read()) else time.sleep(2)) for _ in range(15) if not cf]; print('Cloudflare URL:', cf); tok=os.environ.get('TELEGRAM_BOT_TOKEN','').strip(); cid=os.environ.get('TELEGRAM_CHAT_ID','').strip(); ts=os.environ.get('TAILSCALE_IP','').strip(); msg='Crunchyroll Web UI is Ready!\nCloudflare URL: '+cf+('\nTailscale URL: http://'+ts+':5000\nRDP: '+ts+' (User: RDP)' if ts else ''); (urllib.request.urlopen(urllib.request.Request('https://api.telegram.org/bot'+tok+'/sendMessage', data=urllib.parse.urlencode({'chat_id':cid,'text':msg}).encode())) and print('Sent link to Telegram!')) if (tok and cid and cf) else None"
+exit /b 0
+
+:interactive_mode
 start "Crunchyroll Web UI" /min cmd /c "python app.py"
 timeout /t 2 /nobreak >nul
-
-if exist "cloudflared.exe" (
-    echo.
-    echo Starting Cloudflare Tunnel...
-    echo Look for the https://....trycloudflare.com link below and open it on your PC!
-    echo.
-    del /f /q "cloudflared.log" >nul 2>&1
-    if not "%TELEGRAM_BOT_TOKEN%"=="" if not "%TELEGRAM_CHAT_ID%"=="" (
-        start "" /b powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-            "for ($i = 0; $i -lt 15; $i++) { " ^
-            "  Start-Sleep -Seconds 2; " ^
-            "  if (Test-Path 'cloudflared.log') { " ^
-            "    $m = Select-String -Path 'cloudflared.log' -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' | Select-Object -First 1; " ^
-            "    if ($m) { " ^
-            "      $cfUrl = $m.Matches[0].Value; " ^
-            "      try { Invoke-RestMethod -Uri \"https://api.telegram.org/bot$($env:TELEGRAM_BOT_TOKEN)/sendMessage\" -Method Post -Body @{ chat_id = $env:TELEGRAM_CHAT_ID; text = \"Crunchyroll Web UI is Ready!`nCloudflare URL: $cfUrl\" } | Out-Null } catch {} " ^
-            "      break " ^
-            "    } " ^
-            "  } " ^
-            "}"
-    )
-    cloudflared.exe tunnel --url http://localhost:5000 --logfile cloudflared.log
-) else (
+if not exist "cloudflared.exe" (
     echo [WARNING] cloudflared.exe not found. Open http://localhost:5000 or http://YOUR_RDP_IP:5000
     pause
+    exit /b 0
 )
-
+echo.
+echo Starting Cloudflare Tunnel...
+echo Look for the https://....trycloudflare.com link below and open it on your PC!
+echo.
+del /f /q "cloudflared.log" >nul 2>&1
+start "" /b python -c "import os, re, time, urllib.parse, urllib.request; cf=''; [((cf:=re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', open('cloudflared.log', errors='ignore').read()).group(0)) if os.path.exists('cloudflared.log') and re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', open('cloudflared.log', errors='ignore').read()) else time.sleep(2)) for _ in range(15) if not cf]; tok=os.environ.get('TELEGRAM_BOT_TOKEN','').strip(); cid=os.environ.get('TELEGRAM_CHAT_ID','').strip(); (urllib.request.urlopen(urllib.request.Request('https://api.telegram.org/bot'+tok+'/sendMessage', data=urllib.parse.urlencode({'chat_id':cid,'text':'Crunchyroll Web UI is Ready!\nCloudflare URL: '+cf}).encode()))) if (tok and cid and cf) else None"
+cloudflared.exe tunnel --url http://localhost:5000 --logfile cloudflared.log
 exit /b
 
 :: ===APP_PY_START===
