@@ -5,15 +5,15 @@ on:
 
 jobs:
   secure-rdp:
-    # Agar aapne GitHub par custom 32GB RAM wala runner khareeda hai, 
-    # to 'windows-latest' ko uske naam se replace kar dein.
-    runs-on: windows-latest 
+    runs-on: windows-latest
     timeout-minutes: 3600
 
     steps:
-      - name: Configure Core RDP Settings
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Configure Core RDP & Web UI Firewall
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
                              -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
@@ -21,19 +21,18 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
                              -Name "SecurityLayer" -Value 0 -Force
 
-          # Remove any existing rule with the same name to avoid duplication
           netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          netsh advfirewall firewall delete rule name="WebUI-5000"
+          netsh advfirewall firewall add rule name="WebUI-5000" `
+            dir=in action=allow protocol=TCP localport=5000
+
           Restart-Service -Name TermService -Force
 
       - name: Create RDP User with Custom Password
         run: |
-          # Set Custom Credentials
           $password = "SpoilersHub0"
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
           
@@ -59,10 +58,8 @@ jobs:
 
       - name: Establish Tailscale Connection
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
           
-          # Wait for Tailscale to assign an IP
           $tsIP = $null
           $retries = 0
           while (-not $tsIP -and $retries -lt 10) {
@@ -76,12 +73,10 @@ jobs:
               exit 1
           }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
+
       - name: Verify RDP Accessibility
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
           if (-not $testResult.TcpTestSucceeded) {
               Write-Error "TCP connection to RDP port 3389 failed"
@@ -89,16 +84,38 @@ jobs:
           }
           Write-Host "TCP connectivity successful!"
 
+      - name: Setup and Start Web UI (run.bat)
+        env:
+          AUTO_START: "1"
+          WEB_PASSWORD: ${{ secrets.WEB_PASSWORD }}
+          ETP_RT: ${{ secrets.ETP_RT }}
+        run: |
+          cd web_ui
+          cmd /c run.bat
+          Start-Sleep -Seconds 5
+          if (Test-Path "cloudflared.exe") {
+              Start-Process -FilePath ".\cloudflared.exe" -ArgumentList "tunnel --url http://localhost:5000 --logfile cloudflared.log" -WindowStyle Hidden
+              Start-Sleep -Seconds 6
+              $cfUrl = Select-String -Path "cloudflared.log" -Pattern "https://[a-z0-9-]+\.trycloudflare\.com" | Select-Object -First 1 | ForEach-Object { $_.Matches[0].Value }
+              if ($cfUrl) {
+                  echo "CLOUDFLARE_URL=$cfUrl" >> $env:GITHUB_ENV
+              }
+          }
+
       - name: Maintain Connection
         run: |
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
           Write-Host "Password: SpoilersHub0"
-          Write-Host "==================`n"
+          Write-Host "=== WEB UI ACCESS ==="
+          Write-Host "Tailscale URL : http://$($env:TAILSCALE_IP):5000"
+          if ($env:CLOUDFLARE_URL) {
+              Write-Host "Cloudflare URL: $env:CLOUDFLARE_URL"
+          }
+          Write-Host "====================`n"
           
-          # Keep runner active indefinitely (or until manually cancelled)
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Write-Host "[$(Get-Date)] RDP & Web UI Active - Cancel workflow to terminate"
               Start-Sleep -Seconds 300
           }
