@@ -133,6 +133,26 @@ echo.
 echo Starting Flask Web Server on port 5000...
 if "%AUTO_START%"=="1" (
     start "Crunchyroll Web UI" /b cmd /c "python app.py > web_ui.log 2>&1"
+    timeout /t 3 /nobreak >nul
+    if exist "cloudflared.exe" (
+        del /f /q "cloudflared.log" >nul 2>&1
+        start "Cloudflare Tunnel" /b cmd /c "cloudflared.exe tunnel --url http://localhost:5000 --logfile cloudflared.log"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+            "$cfUrl = $null; " ^
+            "for ($i = 0; $i -lt 12; $i++) { " ^
+            "  Start-Sleep -Seconds 2; " ^
+            "  if (Test-Path 'cloudflared.log') { " ^
+            "    $m = Select-String -Path 'cloudflared.log' -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' | Select-Object -First 1; " ^
+            "    if ($m) { $cfUrl = $m.Matches[0].Value; break } " ^
+            "  } " ^
+            "} " ^
+            "if ($cfUrl) { Write-Host ('Cloudflare URL: ' + $cfUrl) } " ^
+            "if ($env:TELEGRAM_BOT_TOKEN -and $env:TELEGRAM_CHAT_ID -and $cfUrl) { " ^
+            "  $msg = \"Crunchyroll Web UI is Ready!`nCloudflare URL: $cfUrl\"; " ^
+            "  if ($env:TAILSCALE_IP) { $msg += \"`nTailscale URL: http://$($env:TAILSCALE_IP):5000`nRDP: $($env:TAILSCALE_IP) (User: RDP)\" } " ^
+            "  try { Invoke-RestMethod -Uri \"https://api.telegram.org/bot$($env:TELEGRAM_BOT_TOKEN)/sendMessage\" -Method Post -Body @{ chat_id = $env:TELEGRAM_CHAT_ID; text = $msg } | Out-Null; Write-Host 'Sent Cloudflare link to Telegram!' } catch { Write-Warning $_ } " ^
+            "}"
+    )
     exit /b 0
 )
 
@@ -144,7 +164,22 @@ if exist "cloudflared.exe" (
     echo Starting Cloudflare Tunnel...
     echo Look for the https://....trycloudflare.com link below and open it on your PC!
     echo.
-    cloudflared.exe tunnel --url http://localhost:5000
+    del /f /q "cloudflared.log" >nul 2>&1
+    if not "%TELEGRAM_BOT_TOKEN%"=="" if not "%TELEGRAM_CHAT_ID%"=="" (
+        start "" /b powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+            "for ($i = 0; $i -lt 15; $i++) { " ^
+            "  Start-Sleep -Seconds 2; " ^
+            "  if (Test-Path 'cloudflared.log') { " ^
+            "    $m = Select-String -Path 'cloudflared.log' -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' | Select-Object -First 1; " ^
+            "    if ($m) { " ^
+            "      $cfUrl = $m.Matches[0].Value; " ^
+            "      try { Invoke-RestMethod -Uri \"https://api.telegram.org/bot$($env:TELEGRAM_BOT_TOKEN)/sendMessage\" -Method Post -Body @{ chat_id = $env:TELEGRAM_CHAT_ID; text = \"Crunchyroll Web UI is Ready!`nCloudflare URL: $cfUrl\" } | Out-Null } catch {} " ^
+            "      break " ^
+            "    } " ^
+            "  } " ^
+            "}"
+    )
+    cloudflared.exe tunnel --url http://localhost:5000 --logfile cloudflared.log
 ) else (
     echo [WARNING] cloudflared.exe not found. Open http://localhost:5000 or http://YOUR_RDP_IP:5000
     pause
