@@ -342,6 +342,100 @@ def index():
     return render_template("index.html", default_etp_rt=DEFAULT_ETP_RT)
 
 
+def _pick_image(images_obj: dict[str, Any], key: str, target_width: int = 360) -> str:
+    variants = (images_obj or {}).get(key) or []
+    if not variants or not isinstance(variants[0], list):
+        return ""
+    sizes = variants[0]
+    if not sizes:
+        return ""
+    best = min(sizes, key=lambda s: abs(int(s.get("width", 0)) - target_width))
+    return best.get("source") or ""
+
+
+@app.route("/api/search", methods=["POST"])
+def search_anime():
+    payload = request.get_json(silent=True) or {}
+    query = (payload.get("query") or "").strip()
+    etp_rt = (payload.get("etp_rt") or DEFAULT_ETP_RT).strip()
+    if not query:
+        return jsonify({"error": "Please enter a search query."}), 400
+
+    token, _ = _get_cr_access_token(etp_rt)
+    if not token:
+        return jsonify({"error": "Could not authenticate with Crunchyroll."}), 502
+
+    api_url = (
+        "https://www.crunchyroll.com/content/v2/discover/search"
+        f"?q={urllib.parse.quote(query)}&n=12&type=series&ratings=true&locale=en-US"
+    )
+    status, body = _http_request("GET", api_url, headers={"Authorization": f"Bearer {token}"})
+    if status != 200:
+        return jsonify({"error": f"Crunchyroll search failed (HTTP {status})."}), 502
+
+    results = []
+    for group in body.get("data") or []:
+        for item in group.get("items") or []:
+            if item.get("type") not in ("series", None):
+                continue
+            sid = item.get("id") or ""
+            slug = item.get("slug_title") or "series"
+            meta = item.get("series_metadata") or {}
+            results.append(
+                {
+                    "id": sid,
+                    "title": item.get("title") or "",
+                    "url": f"https://www.crunchyroll.com/series/{sid}/{slug}",
+                    "poster": _pick_image(item.get("images") or {}, "poster_tall", 360),
+                    "season_count": meta.get("season_count") or 0,
+                    "episode_count": meta.get("episode_count") or 0,
+                }
+            )
+    return jsonify({"results": results})
+
+
+@app.route("/api/season_episodes", methods=["POST"])
+def season_episodes():
+    payload = request.get_json(silent=True) or {}
+    season_id = (payload.get("season_id") or "").strip()
+    etp_rt = (payload.get("etp_rt") or DEFAULT_ETP_RT).strip()
+    if not season_id:
+        return jsonify({"episodes": []})
+
+    token, _ = _get_cr_access_token(etp_rt)
+    if not token:
+        return jsonify({"episodes": []})
+
+    api_url = (
+        f"https://www.crunchyroll.com/content/v2/cms/seasons/{season_id}/episodes"
+        "?preferred_audio_language=ja-JP&locale=en-US"
+    )
+    status, body = _http_request("GET", api_url, headers={"Authorization": f"Bearer {token}"})
+    if status != 200:
+        return jsonify({"episodes": []})
+
+    episodes = []
+    for ep in body.get("data") or []:
+        ep_id = ep.get("id") or ""
+        slug = ep.get("slug_title") or "episode"
+        ep_num = ep.get("episode_number")
+        versions = ep.get("versions") or []
+        aud = [v.get("audio_locale") for v in versions if v.get("audio_locale")]
+        if not aud and ep.get("audio_locale"):
+            aud = [ep["audio_locale"]]
+        episodes.append(
+            {
+                "id": ep_id,
+                "episode_number": ep_num if ep_num is not None else "",
+                "title": ep.get("title") or f"Episode {ep_num}",
+                "url": f"https://www.crunchyroll.com/watch/{ep_id}/{slug}",
+                "thumbnail": _pick_image(ep.get("images") or {}, "thumbnail", 320),
+                "audio_locales": list(dict.fromkeys(aud)),
+            }
+        )
+    return jsonify({"episodes": episodes})
+
+
 @app.route("/api/fetch_info", methods=["POST"])
 def fetch_info():
     payload = request.get_json(silent=True) or {}
@@ -381,6 +475,7 @@ def fetch_info():
                     if s_num:
                         seasons_out.append(
                             {
+                                "season_id": sid,
                                 "season_number": s_num,
                                 "title": s_title,
                                 "episode_count": ep_count,
@@ -643,10 +738,10 @@ if __name__ == "__main__":
             background: radial-gradient(circle at top, #1b1e2b 0%, var(--bg) 60%);
             color: var(--text);
             min-height: 100vh;
-            padding: 32px 16px;
+            padding: 28px 16px;
         }
-        .wrap { max-width: 740px; margin: 0 auto; }
-        .header { text-align: center; margin-bottom: 24px; }
+        .wrap { max-width: 860px; margin: 0 auto; }
+        .header { text-align: center; margin-bottom: 22px; }
         .header h1 {
             margin: 0 0 6px;
             font-size: 28px;
@@ -658,22 +753,22 @@ if __name__ == "__main__":
             background: var(--card);
             border: 1px solid var(--border);
             border-radius: 14px;
-            padding: 24px;
+            padding: 22px;
             box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
             margin-bottom: 18px;
         }
         .field { margin-bottom: 16px; }
         label {
             display: block;
-            font-size: 13px;
-            font-weight: 600;
+            font-size: 12px;
+            font-weight: 700;
             color: var(--muted);
             margin-bottom: 7px;
             text-transform: uppercase;
             letter-spacing: 0.5px;
         }
         .input-row { display: flex; gap: 10px; }
-        input[type="text"], input[type="password"] {
+        input[type="text"] {
             width: 100%;
             background: var(--card-2);
             color: var(--text);
@@ -697,6 +792,7 @@ if __name__ == "__main__":
             align-items: center;
             justify-content: center;
             gap: 8px;
+            white-space: nowrap;
         }
         .btn-primary { background: var(--accent); color: #fff; }
         .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
@@ -706,6 +802,93 @@ if __name__ == "__main__":
         .btn-danger { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
         .btn:disabled { opacity: 0.5; cursor: not-allowed; }
         .btn-full { width: 100%; padding: 13px; font-size: 15px; }
+
+        /* Search Results Poster Grid */
+        .search-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+            gap: 12px;
+            margin-top: 14px;
+        }
+        .anime-card {
+            background: var(--card-2);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            overflow: hidden;
+            cursor: pointer;
+            transition: transform 0.15s ease, border-color 0.15s ease;
+            display: flex;
+            flex-direction: column;
+        }
+        .anime-card:hover {
+            transform: translateY(-3px);
+            border-color: var(--accent);
+        }
+        .anime-card img {
+            width: 100%;
+            aspect-ratio: 2 / 3;
+            object-fit: cover;
+            background: #11131a;
+            display: block;
+        }
+        .anime-card-body { padding: 9px 10px; }
+        .anime-card-title {
+            font-size: 13px;
+            font-weight: 600;
+            line-height: 1.3;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+        .anime-card-meta {
+            font-size: 11px;
+            color: var(--muted);
+            margin-top: 4px;
+        }
+
+        /* Episode Grid */
+        .ep-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+            gap: 10px;
+            max-height: 310px;
+            overflow-y: auto;
+            padding-right: 4px;
+            margin-top: 10px;
+        }
+        .ep-card {
+            background: var(--card-2);
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            overflow: hidden;
+            cursor: pointer;
+            transition: border-color 0.15s ease;
+        }
+        .ep-card:hover { border-color: var(--accent); }
+        .ep-card.active {
+            border-color: var(--accent);
+            background: rgba(244, 117, 33, 0.15);
+        }
+        .ep-card img {
+            width: 100%;
+            aspect-ratio: 16 / 9;
+            object-fit: cover;
+            background: #11131a;
+            display: block;
+        }
+        .ep-card-body { padding: 8px 10px; }
+        .ep-num { font-size: 11px; font-weight: 700; color: var(--accent); }
+        .ep-title {
+            font-size: 12px;
+            font-weight: 500;
+            margin-top: 2px;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
         .chips { display: flex; flex-wrap: wrap; gap: 8px; }
         .chip {
             background: var(--card-2);
@@ -786,9 +969,10 @@ if __name__ == "__main__":
 <div class="wrap">
     <div class="header">
         <h1>Crunchyroll Downloader</h1>
-        <p>Fetch seasons &amp; audio tracks, download MKV, and save directly in your browser</p>
+        <p>Search anime with posters, pick an episode or whole season, and download MKV directly</p>
     </div>
 
+    <!-- Search Card -->
     <div class="card">
         <div class="field">
             <label for="etp_rt">Crunchyroll etp-rt Cookie</label>
@@ -796,41 +980,62 @@ if __name__ == "__main__":
         </div>
 
         <div class="field">
-            <label for="url">Crunchyroll Series or Episode URL</label>
+            <label for="searchQuery">Search Anime</label>
+            <div class="input-row">
+                <input type="text" id="searchQuery" placeholder="Search e.g. Solo Leveling, One Piece, Demon Slayer..." onkeydown="if(event.key==='Enter') searchAnime()">
+                <button class="btn btn-primary" id="searchBtn" onclick="searchAnime()">Search</button>
+            </div>
+        </div>
+
+        <div id="searchError" class="error-box hidden"></div>
+        <div id="searchResults" class="search-grid hidden"></div>
+
+        <div class="field" style="margin-top:16px; margin-bottom:0;">
+            <label for="url">Or Paste Direct Crunchyroll URL</label>
             <div class="input-row">
                 <input type="text" id="url" placeholder="https://www.crunchyroll.com/series/... or /watch/...">
                 <button class="btn btn-secondary" id="fetchBtn" onclick="fetchInfo()">Fetch Info</button>
             </div>
         </div>
+    </div>
 
-        <div id="optionsSection" class="hidden">
-            <div id="mediaTitle" class="title-badge hidden"></div>
+    <!-- Options Card -->
+    <div class="card hidden" id="optionsSection">
+        <div id="mediaTitle" class="title-badge hidden"></div>
 
-            <div class="field hidden" id="seasonField">
-                <label>Season</label>
-                <div class="chips" id="seasonChips"></div>
-            </div>
-
-            <div class="field">
-                <label>Video Quality</label>
-                <div class="chips" id="qualityChips">
-                    <div class="chip" data-q="1080p" onclick="selectQuality('1080p')">1080p FHD</div>
-                    <div class="chip" data-q="720p" onclick="selectQuality('720p')">720p HD</div>
-                    <div class="chip active" data-q="480p" onclick="selectQuality('480p')">480p SD</div>
-                </div>
-            </div>
-
-            <div class="field">
-                <label>Audio Language(s)</label>
-                <div class="chips" id="audioChips"></div>
-            </div>
-
-            <button class="btn btn-primary btn-full" id="startBtn" onclick="startDownload()">Start Download</button>
+        <div class="field hidden" id="seasonField">
+            <label>Season</label>
+            <div class="chips" id="seasonChips"></div>
         </div>
 
+        <div class="field hidden" id="episodeField">
+            <label>Download Scope</label>
+            <div class="chips" style="margin-bottom:8px;">
+                <div class="chip active" id="wholeSeasonChip" onclick="selectWholeSeason()">Download Whole Season</div>
+            </div>
+            <div id="episodesLoading" class="status-line hidden">Loading episodes...</div>
+            <div id="episodeGrid" class="ep-grid hidden"></div>
+        </div>
+
+        <div class="field">
+            <label>Video Quality</label>
+            <div class="chips" id="qualityChips">
+                <div class="chip" data-q="1080p" onclick="selectQuality('1080p')">1080p FHD</div>
+                <div class="chip" data-q="720p" onclick="selectQuality('720p')">720p HD</div>
+                <div class="chip active" data-q="480p" onclick="selectQuality('480p')">480p SD</div>
+            </div>
+        </div>
+
+        <div class="field">
+            <label>Audio Language(s)</label>
+            <div class="chips" id="audioChips"></div>
+        </div>
+
+        <button class="btn btn-primary btn-full" id="startBtn" onclick="startDownload()">Start Download</button>
         <div id="fetchError" class="error-box hidden"></div>
     </div>
 
+    <!-- Progress Card -->
     <div class="card hidden" id="progressCard">
         <div style="display:flex; justify-content:space-between; align-items:center;">
             <strong>Download Status</strong>
@@ -867,8 +1072,10 @@ const LOCALE_NAMES = {
 
 let state = {
     type: "episode",
+    seriesUrl: "",
     seasons: [],
     selectedSeason: "",
+    selectedEpisodeUrl: "",
     selectedQuality: "480p",
     selectedAudio: ["ja-JP"],
     taskId: null
@@ -895,7 +1102,7 @@ function selectQuality(q) {
 }
 
 function renderAudioChips(locales) {
-    const list = (locales && locales.length) ? [...locales] : ["hi-IN", "en-US", "ja-JP", "ta-IN", "te-IN"];
+    const list = (locales && locales.length) ? [...locales] : ["ja-JP", "en-US", "hi-IN", "ta-IN", "te-IN"];
     if (!list.includes("ALL")) list.push("ALL");
 
     const valid = state.selectedAudio.filter(a => list.includes(a));
@@ -919,17 +1126,148 @@ function renderAudioChips(locales) {
     });
 }
 
+async function searchAnime() {
+    const query = document.getElementById("searchQuery").value.trim();
+    const etp_rt = document.getElementById("etp_rt").value.trim();
+    const errBox = document.getElementById("searchError");
+    const grid = document.getElementById("searchResults");
+    errBox.classList.add("hidden");
+
+    if (!query) return;
+    const btn = document.getElementById("searchBtn");
+    btn.disabled = true;
+    btn.innerText = "Searching...";
+
+    try {
+        const res = await fetch("/api/search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query, etp_rt })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Search failed.");
+
+        grid.innerHTML = "";
+        if (!data.results || !data.results.length) {
+            errBox.innerText = "No anime found for that search.";
+            errBox.classList.remove("hidden");
+            grid.classList.add("hidden");
+            return;
+        }
+
+        data.results.forEach(item => {
+            const card = document.createElement("div");
+            card.className = "anime-card";
+            const imgHtml = item.poster ? `<img src="${item.poster}" alt="">` : `<div style="aspect-ratio:2/3;background:#11131a;"></div>`;
+            const meta = [
+                item.season_count ? `${item.season_count}S` : "",
+                item.episode_count ? `${item.episode_count} Eps` : ""
+            ].filter(Boolean).join(" • ");
+            card.innerHTML = `
+                ${imgHtml}
+                <div class="anime-card-body">
+                    <div class="anime-card-title">${item.title}</div>
+                    <div class="anime-card-meta">${meta}</div>
+                </div>
+            `;
+            card.onclick = () => {
+                document.getElementById("url").value = item.url;
+                fetchInfo();
+                document.getElementById("optionsSection").scrollIntoView({ behavior: "smooth" });
+            };
+            grid.appendChild(card);
+        });
+        grid.classList.remove("hidden");
+    } catch (err) {
+        errBox.innerText = err.message;
+        errBox.classList.remove("hidden");
+    } finally {
+        btn.disabled = false;
+        btn.innerText = "Search";
+    }
+}
+
+function selectWholeSeason() {
+    state.selectedEpisodeUrl = "";
+    document.getElementById("wholeSeasonChip").classList.add("active");
+    document.querySelectorAll("#episodeGrid .ep-card").forEach(el => el.classList.remove("active"));
+    document.getElementById("startBtn").innerText =
+        state.selectedSeason === "ALL" ? "Download All Seasons" : `Download Season ${state.selectedSeason}`;
+}
+
+async function loadSeasonEpisodes(seasonObj) {
+    const epField = document.getElementById("episodeField");
+    const epGrid = document.getElementById("episodeGrid");
+    const epLoading = document.getElementById("episodesLoading");
+
+    if (!seasonObj || !seasonObj.season_id) {
+        epGrid.classList.add("hidden");
+        return;
+    }
+
+    epField.classList.remove("hidden");
+    epGrid.classList.add("hidden");
+    epLoading.classList.remove("hidden");
+    epGrid.innerHTML = "";
+
+    try {
+        const res = await fetch("/api/season_episodes", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                season_id: seasonObj.season_id,
+                etp_rt: document.getElementById("etp_rt").value.trim()
+            })
+        });
+        const data = await res.json();
+        const eps = data.episodes || [];
+        if (eps.length) {
+            eps.forEach(ep => {
+                const card = document.createElement("div");
+                card.className = "ep-card";
+                const thumb = ep.thumbnail ? `<img src="${ep.thumbnail}" alt="">` : "";
+                card.innerHTML = `
+                    ${thumb}
+                    <div class="ep-card-body">
+                        <div class="ep-num">Episode ${ep.episode_number}</div>
+                        <div class="ep-title">${ep.title}</div>
+                    </div>
+                `;
+                card.onclick = () => {
+                    state.selectedEpisodeUrl = ep.url;
+                    document.getElementById("wholeSeasonChip").classList.remove("active");
+                    document.querySelectorAll("#episodeGrid .ep-card").forEach(el => el.classList.remove("active"));
+                    card.classList.add("active");
+                    if (ep.audio_locales && ep.audio_locales.length) {
+                        renderAudioChips(ep.audio_locales);
+                    }
+                    document.getElementById("startBtn").innerText = `Download Episode ${ep.episode_number}`;
+                };
+                epGrid.appendChild(card);
+            });
+            epGrid.classList.remove("hidden");
+        }
+    } finally {
+        epLoading.classList.add("hidden");
+    }
+}
+
 function selectSeason(seasonNum) {
     state.selectedSeason = seasonNum;
+    state.selectedEpisodeUrl = "";
     document.querySelectorAll("#seasonChips .chip").forEach(el => {
         el.classList.toggle("active", el.dataset.s === seasonNum);
     });
     if (seasonNum === "ALL") {
         const allAud = [...new Set(state.seasons.flatMap(s => s.audio_locales || []))];
         renderAudioChips(allAud);
+        document.getElementById("episodeField").classList.add("hidden");
+        document.getElementById("startBtn").innerText = "Download All Seasons";
     } else {
         const matched = state.seasons.find(s => s.season_number === seasonNum);
         renderAudioChips(matched ? matched.audio_locales : []);
+        selectWholeSeason();
+        loadSeasonEpisodes(matched);
     }
 }
 
@@ -955,7 +1293,9 @@ async function fetchInfo() {
         if (!res.ok) throw new Error(data.error || "Failed to fetch info.");
 
         state.type = data.type;
+        state.seriesUrl = url;
         state.seasons = data.seasons || [];
+        state.selectedEpisodeUrl = "";
 
         const titleEl = document.getElementById("mediaTitle");
         if (data.title) {
@@ -973,7 +1313,7 @@ async function fetchInfo() {
             seasonField.classList.remove("hidden");
             const seasonsList = state.seasons.length
                 ? state.seasons
-                : [{ season_number: "1", title: "Season 1", episode_count: 0, audio_locales: [] }];
+                : [{ season_id: "", season_number: "1", title: "Season 1", episode_count: 0, audio_locales: [] }];
 
             seasonsList.forEach(s => {
                 const chip = document.createElement("div");
@@ -996,8 +1336,10 @@ async function fetchInfo() {
             selectSeason(seasonsList[0].season_number);
         } else {
             seasonField.classList.add("hidden");
+            document.getElementById("episodeField").classList.add("hidden");
             state.selectedSeason = "";
             renderAudioChips(data.audio_locales || []);
+            document.getElementById("startBtn").innerText = "Start Download";
         }
 
         document.getElementById("optionsSection").classList.remove("hidden");
@@ -1012,8 +1354,12 @@ async function fetchInfo() {
 
 async function startDownload() {
     const startBtn = document.getElementById("startBtn");
+    const prevText = startBtn.innerText;
     startBtn.disabled = true;
     startBtn.innerText = "Downloading...";
+
+    const targetUrl = state.selectedEpisodeUrl || document.getElementById("url").value.trim();
+    const targetSeason = state.selectedEpisodeUrl ? "" : state.selectedSeason;
 
     document.getElementById("progressCard").classList.remove("hidden");
     document.getElementById("filesList").innerHTML = "";
@@ -1026,10 +1372,10 @@ async function startDownload() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-            url: document.getElementById("url").value.trim(),
+            url: targetUrl,
             etp_rt: document.getElementById("etp_rt").value.trim(),
             quality: state.selectedQuality,
-            season: state.selectedSeason,
+            season: targetSeason,
             audio_langs: state.selectedAudio
         })
     });
@@ -1037,11 +1383,11 @@ async function startDownload() {
     if (!res.ok) {
         document.getElementById("statusText").innerText = data.error || "Failed to start.";
         startBtn.disabled = false;
-        startBtn.innerText = "Start Download";
+        startBtn.innerText = prevText;
         return;
     }
     state.taskId = data.task_id;
-    pollProgress();
+    pollProgress(prevText);
 }
 
 async function deleteFile(idx, rowId) {
@@ -1050,7 +1396,7 @@ async function deleteFile(idx, rowId) {
     if (row) row.remove();
 }
 
-async function pollProgress() {
+async function pollProgress(btnLabel) {
     const res = await fetch(`/api/progress/${state.taskId}`);
     const data = await res.json();
 
@@ -1063,7 +1409,7 @@ async function pollProgress() {
     if (data.done) {
         const startBtn = document.getElementById("startBtn");
         startBtn.disabled = false;
-        startBtn.innerText = "Start Download";
+        startBtn.innerText = btnLabel || "Start Download";
 
         if (data.success && data.files && data.files.length) {
             const list = document.getElementById("filesList");
@@ -1091,7 +1437,7 @@ async function pollProgress() {
             logsBox.classList.remove("hidden");
         }
     } else {
-        setTimeout(pollProgress, 1000);
+        setTimeout(() => pollProgress(btnLabel), 1000);
     }
 }
 </script>
