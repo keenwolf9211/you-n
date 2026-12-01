@@ -540,7 +540,7 @@ def fetch_info():
     return jsonify({"type": "episode", "title": "", "seasons": [], "audio_locales": []})
 
 
-def _run_download(task_id: str, command: list[str]) -> None:
+def _run_download(task_id: str, commands: list[list[str]]) -> None:
     task = download_tasks[task_id]
     existing_mkvs = set(glob.glob(str(BASE_DIR / "**" / "*.mkv"), recursive=True))
     start_time = time.time()
@@ -549,64 +549,71 @@ def _run_download(task_id: str, command: list[str]) -> None:
     sub_env = os.environ.copy()
     sub_env["PATH"] = f"{BASE_DIR}{os.pathsep}{BASE_DIR.parent}{os.pathsep}{sub_env.get('PATH', '')}"
 
+    total_cmds = len(commands)
     try:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            cwd=str(BASE_DIR),
-            env=sub_env,
-        )
-        assert process.stdout is not None
-        for line in process.stdout:
-            for part in re.split(r"[\r\n]+", line):
-                part = part.strip()
-                if not part:
-                    continue
-                task["status"] = part[:200]
-                recent_lines.append(part[:200])
-                match = re.search(r"(\d+(?:\.\d+)?)%", part)
-                if match:
-                    task["percent"] = round(float(match.group(1)))
-        process.wait()
+        for cmd_idx, command in enumerate(commands, start=1):
+            prefix = f"[{cmd_idx}/{total_cmds}] " if total_cmds > 1 else ""
+            task["status"] = f"{prefix}Starting..."
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=str(BASE_DIR),
+                env=sub_env,
+            )
+            assert process.stdout is not None
+            for line in process.stdout:
+                for part in re.split(r"[\r\n]+", line):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    task["status"] = f"{prefix}{part[:185]}"
+                    recent_lines.append(f"{prefix}{part[:185]}")
+                    match = re.search(r"(\d+(?:\.\d+)?)%", part)
+                    if match:
+                        item_pct = float(match.group(1))
+                        overall_pct = ((cmd_idx - 1) * 100.0 + item_pct) / total_cmds
+                        task["percent"] = round(overall_pct)
+            process.wait()
 
-        if process.returncode != 0:
-            task["status"] = f"Downloader failed (exit code {process.returncode})."
-            logs_str = "\n".join(recent_lines)
-            if "getEpisodeInfo" in logs_str and "index out of range" in logs_str:
-                logs_str += (
-                    "\n\nHint: Crunchyroll returned no matching track — either the selected "
-                    "Audio Language is not available for this episode (try ja-JP or ALL), "
-                    "or your etp-rt cookie is expired."
-                )
-            task["logs"] = logs_str
+            if process.returncode != 0:
+                task["status"] = f"{prefix}Downloader failed (exit code {process.returncode})."
+                logs_str = "\n".join(recent_lines)
+                if "getEpisodeInfo" in logs_str and "index out of range" in logs_str:
+                    logs_str += (
+                        "\n\nHint: Crunchyroll returned no matching track — either the selected "
+                        "Audio Language is not available for this episode (try ja-JP or ALL), "
+                        "or your etp-rt cookie is expired."
+                    )
+                task["logs"] = logs_str
+                return
+
+        current_mkvs = set(glob.glob(str(BASE_DIR / "**" / "*.mkv"), recursive=True))
+        new_mkvs = sorted(current_mkvs - existing_mkvs, key=os.path.getmtime)
+        if not new_mkvs:
+            new_mkvs = sorted(
+                [f for f in current_mkvs if os.path.getmtime(f) >= start_time - 1],
+                key=os.path.getmtime,
+            )
+        if new_mkvs:
+            task["files"] = [
+                {
+                    "name": os.path.basename(f),
+                    "size": os.path.getsize(f),
+                    "path": f,
+                }
+                for f in new_mkvs
+            ]
+            task["percent"] = 100
+            task["success"] = True
+            task["status"] = f"Ready! {len(new_mkvs)} file(s) downloaded."
         else:
-            current_mkvs = set(glob.glob(str(BASE_DIR / "**" / "*.mkv"), recursive=True))
-            new_mkvs = sorted(current_mkvs - existing_mkvs, key=os.path.getmtime)
-            if not new_mkvs:
-                new_mkvs = sorted(
-                    [f for f in current_mkvs if os.path.getmtime(f) >= start_time - 1],
-                    key=os.path.getmtime,
-                )
-            if new_mkvs:
-                task["files"] = [
-                    {
-                        "name": os.path.basename(f),
-                        "size": os.path.getsize(f),
-                        "path": f,
-                    }
-                    for f in new_mkvs
-                ]
-                task["percent"] = 100
-                task["success"] = True
-                task["status"] = f"Ready! {len(new_mkvs)} file(s) downloaded."
-            else:
-                task["status"] = "Download finished, but no MKV file was found."
-                task["logs"] = "\n".join(recent_lines)
+            task["status"] = "Download finished, but no MKV file was found."
+            task["logs"] = "\n".join(recent_lines)
     except Exception as exc:
         task["status"] = f"Error: {exc}"
     finally:
@@ -617,33 +624,75 @@ def _run_download(task_id: str, command: list[str]) -> None:
 def start_download():
     payload = request.get_json(silent=True) or {}
     url = _normalize_cr_url(payload.get("url") or "")
+    raw_urls = payload.get("urls") or []
+    urls = [_normalize_cr_url(u) for u in raw_urls if isinstance(u, str) and "crunchyroll.com" in u]
+
     etp_rt = (payload.get("etp_rt") or DEFAULT_ETP_RT).strip()
     quality = (payload.get("quality") or "480p").strip()
-    season = (payload.get("season") or "").strip()
+
+    raw_seasons = payload.get("seasons") or []
+    if not raw_seasons and payload.get("season"):
+        raw_seasons = [payload.get("season")]
+    seasons = [str(s).strip() for s in raw_seasons if str(s).strip()]
+
     audio_langs = payload.get("audio_langs") or ["ja-JP"]
     if isinstance(audio_langs, list):
         audio_arg = ",".join(audio_langs) if audio_langs else "ja-JP"
     else:
         audio_arg = str(audio_langs).strip() or "ja-JP"
 
-    if "crunchyroll.com" not in url:
+    if not urls and "crunchyroll.com" not in url:
         return jsonify({"error": "Invalid Crunchyroll URL."}), 400
     if not os.path.exists(BINARY):
         return jsonify({"error": f"Downloader binary not found at {BINARY}"}), 500
 
-    command = [
-        BINARY,
-        "--url",
-        url,
-        "--etp-rt",
-        etp_rt,
-        "--video-quality",
-        quality,
-        "--audio-lang",
-        audio_arg,
-    ]
-    if "/series/" in url and season and season != "ALL":
-        command.extend(["--season", season])
+    commands: list[list[str]] = []
+    if urls:
+        for ep_url in urls:
+            commands.append(
+                [
+                    BINARY,
+                    "--url",
+                    ep_url,
+                    "--etp-rt",
+                    etp_rt,
+                    "--video-quality",
+                    quality,
+                    "--audio-lang",
+                    audio_arg,
+                ]
+            )
+    elif "/series/" in url and seasons and "ALL" not in seasons:
+        for s_num in seasons:
+            commands.append(
+                [
+                    BINARY,
+                    "--url",
+                    url,
+                    "--etp-rt",
+                    etp_rt,
+                    "--video-quality",
+                    quality,
+                    "--audio-lang",
+                    audio_arg,
+                    "--season",
+                    s_num,
+                ]
+            )
+    else:
+        commands.append(
+            [
+                BINARY,
+                "--url",
+                url,
+                "--etp-rt",
+                etp_rt,
+                "--video-quality",
+                quality,
+                "--audio-lang",
+                audio_arg,
+            ]
+        )
 
     task_id = uuid.uuid4().hex[:12]
     download_tasks[task_id] = {
@@ -654,7 +703,7 @@ def start_download():
         "files": [],
         "logs": "",
     }
-    thread = threading.Thread(target=_run_download, args=(task_id, command), daemon=True)
+    thread = threading.Thread(target=_run_download, args=(task_id, commands), daemon=True)
     thread.start()
     return jsonify({"task_id": task_id})
 
@@ -717,125 +766,275 @@ if __name__ == "__main__":
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Crunchyroll Downloader</title>
+    <title>Crunchyroll Studio — Downloader</title>
     <style>
         :root {
-            --bg: #0e1015;
-            --card: #171a23;
-            --card-2: #1f2430;
-            --border: #2c3242;
+            --bg: #07080c;
+            --surface: rgba(18, 21, 30, 0.78);
+            --surface-solid: #12151e;
+            --surface-2: rgba(28, 33, 47, 0.85);
+            --border: rgba(255, 255, 255, 0.08);
+            --border-strong: rgba(255, 255, 255, 0.16);
             --accent: #f47521;
-            --accent-hover: #ff8533;
-            --text: #f3f4f6;
-            --muted: #9ca3af;
+            --accent-2: #ff9a44;
+            --accent-glow: rgba(244, 117, 33, 0.32);
+            --text: #f8fafc;
+            --muted: #94a3b8;
             --success: #22c55e;
             --danger: #ef4444;
         }
         * { box-sizing: border-box; }
+        html { scroll-behavior: smooth; }
         body {
             margin: 0;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-            background: radial-gradient(circle at top, #1b1e2b 0%, var(--bg) 60%);
+            font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--bg);
+            background-image:
+                radial-gradient(ellipse 80% 50% at 50% -15%, rgba(244, 117, 33, 0.18), transparent 65%),
+                radial-gradient(ellipse 60% 40% at 90% 20%, rgba(99, 102, 241, 0.10), transparent 60%),
+                radial-gradient(ellipse 50% 40% at 10% 80%, rgba(244, 117, 33, 0.08), transparent 60%);
             color: var(--text);
             min-height: 100vh;
-            padding: 28px 16px;
+            -webkit-font-smoothing: antialiased;
         }
-        .wrap { max-width: 860px; margin: 0 auto; }
-        .header { text-align: center; margin-bottom: 22px; }
-        .header h1 {
-            margin: 0 0 6px;
-            font-size: 28px;
-            color: var(--accent);
-            letter-spacing: -0.4px;
+
+        /* Top Glass Navbar */
+        .topbar {
+            position: sticky;
+            top: 0;
+            z-index: 50;
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            background: rgba(7, 8, 12, 0.72);
+            border-bottom: 1px solid var(--border);
         }
-        .header p { margin: 0; color: var(--muted); font-size: 14px; }
-        .card {
-            background: var(--card);
+        .topbar-inner {
+            max-width: 1040px;
+            margin: 0 auto;
+            padding: 14px 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 11px;
+            font-weight: 800;
+            font-size: 17px;
+            letter-spacing: -0.3px;
+        }
+        .brand-logo {
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            background: linear-gradient(135deg, var(--accent), var(--accent-2));
+            display: grid;
+            place-items: center;
+            color: #fff;
+            font-size: 16px;
+            box-shadow: 0 6px 18px var(--accent-glow);
+        }
+        .cookie-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 13px;
+            border-radius: 999px;
+            background: var(--surface-2);
             border: 1px solid var(--border);
-            border-radius: 14px;
-            padding: 22px;
-            box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
-            margin-bottom: 18px;
+            color: var(--muted);
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
         }
-        .field { margin-bottom: 16px; }
+        .cookie-pill:hover { border-color: var(--accent); color: var(--text); }
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--success);
+            box-shadow: 0 0 8px var(--success);
+        }
+
+        /* Main Container */
+        .wrap { max-width: 1040px; margin: 0 auto; padding: 34px 20px 64px; }
+        .hero { text-align: center; margin-bottom: 30px; }
+        .hero-tag {
+            display: inline-block;
+            padding: 5px 12px;
+            border-radius: 999px;
+            background: rgba(244, 117, 33, 0.12);
+            border: 1px solid rgba(244, 117, 33, 0.3);
+            color: var(--accent-2);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.9px;
+            text-transform: uppercase;
+            margin-bottom: 12px;
+        }
+        .hero h1 {
+            margin: 0 0 10px;
+            font-size: clamp(28px, 4.5vw, 42px);
+            font-weight: 800;
+            letter-spacing: -1px;
+            background: linear-gradient(180deg, #ffffff 20%, #cbd5e1 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .hero p { margin: 0 auto; max-width: 560px; color: var(--muted); font-size: 15px; line-height: 1.5; }
+
+        /* Glass Cards */
+        .card {
+            background: var(--surface);
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 24px;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+            margin-bottom: 22px;
+            animation: fadeUp 0.28s ease;
+        }
+        @keyframes fadeUp {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .field { margin-bottom: 20px; }
+        .field:last-child { margin-bottom: 0; }
         label {
             display: block;
-            font-size: 12px;
+            font-size: 11px;
             font-weight: 700;
             color: var(--muted);
-            margin-bottom: 7px;
+            margin-bottom: 9px;
             text-transform: uppercase;
-            letter-spacing: 0.5px;
+            letter-spacing: 0.8px;
         }
-        .input-row { display: flex; gap: 10px; }
-        input[type="text"] {
-            width: 100%;
-            background: var(--card-2);
+
+        /* Inputs & Buttons */
+        .input-group {
+            display: flex;
+            gap: 10px;
+            background: rgba(10, 12, 18, 0.75);
+            border: 1px solid var(--border-strong);
+            border-radius: 13px;
+            padding: 6px;
+            transition: border-color 0.2s, box-shadow 0.2s;
+        }
+        .input-group:focus-within {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px rgba(244, 117, 33, 0.15);
+        }
+        .input-group input {
+            flex: 1;
+            background: transparent;
+            border: none;
             color: var(--text);
-            border: 1px solid var(--border);
-            border-radius: 9px;
-            padding: 11px 14px;
+            padding: 10px 12px;
             font-size: 14px;
             outline: none;
-            transition: border-color 0.2s;
+            min-width: 0;
         }
-        input:focus { border-color: var(--accent); }
+        .solo-input {
+            width: 100%;
+            background: rgba(10, 12, 18, 0.75);
+            color: var(--text);
+            border: 1px solid var(--border-strong);
+            border-radius: 11px;
+            padding: 11px 14px;
+            font-size: 13px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            outline: none;
+        }
+        .solo-input:focus { border-color: var(--accent); }
+
         .btn {
             border: none;
-            border-radius: 9px;
-            padding: 11px 18px;
+            border-radius: 10px;
+            padding: 11px 20px;
             font-size: 14px;
             font-weight: 600;
             cursor: pointer;
-            transition: all 0.15s ease;
+            transition: all 0.18s ease;
             display: inline-flex;
             align-items: center;
             justify-content: center;
             gap: 8px;
             white-space: nowrap;
         }
-        .btn-primary { background: var(--accent); color: #fff; }
-        .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
-        .btn-secondary { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
-        .btn-secondary:hover:not(:disabled) { border-color: var(--accent); }
-        .btn-success { background: var(--success); color: #052e16; text-decoration: none; }
-        .btn-danger { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
-        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-        .btn-full { width: 100%; padding: 13px; font-size: 15px; }
+        .btn-primary {
+            background: linear-gradient(135deg, var(--accent), var(--accent-2));
+            color: #fff;
+            box-shadow: 0 8px 22px var(--accent-glow);
+        }
+        .btn-primary:hover:not(:disabled) {
+            transform: translateY(-1px);
+            box-shadow: 0 12px 28px rgba(244, 117, 33, 0.45);
+        }
+        .btn-secondary {
+            background: var(--surface-2);
+            color: var(--text);
+            border: 1px solid var(--border);
+        }
+        .btn-secondary:hover:not(:disabled) { border-color: var(--accent); color: #fff; }
+        .btn-success {
+            background: linear-gradient(135deg, #22c55e, #16a34a);
+            color: #fff;
+            text-decoration: none;
+            box-shadow: 0 6px 16px rgba(34, 197, 94, 0.28);
+        }
+        .btn-danger {
+            background: rgba(239, 68, 68, 0.14);
+            color: #fca5a5;
+            border: 1px solid rgba(239, 68, 68, 0.3);
+        }
+        .btn-danger:hover { background: rgba(239, 68, 68, 0.25); }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none !important; }
+        .btn-full { width: 100%; padding: 15px; font-size: 15px; font-weight: 700; border-radius: 12px; }
 
-        /* Search Results Poster Grid */
+        /* Poster Grid */
         .search-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
-            gap: 12px;
-            margin-top: 14px;
+            grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+            gap: 14px;
+            margin-top: 18px;
         }
         .anime-card {
-            background: var(--card-2);
+            position: relative;
+            background: var(--surface-solid);
             border: 1px solid var(--border);
-            border-radius: 10px;
+            border-radius: 13px;
             overflow: hidden;
             cursor: pointer;
-            transition: transform 0.15s ease, border-color 0.15s ease;
-            display: flex;
-            flex-direction: column;
+            transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.2s, box-shadow 0.22s;
         }
         .anime-card:hover {
-            transform: translateY(-3px);
+            transform: translateY(-5px) scale(1.01);
             border-color: var(--accent);
+            box-shadow: 0 16px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--accent-glow);
         }
         .anime-card img {
             width: 100%;
             aspect-ratio: 2 / 3;
             object-fit: cover;
-            background: #11131a;
             display: block;
+            background: #0d0f17;
         }
-        .anime-card-body { padding: 9px 10px; }
+        .anime-card-body {
+            position: absolute;
+            inset: auto 0 0 0;
+            padding: 36px 11px 11px;
+            background: linear-gradient(180deg, transparent 0%, rgba(7, 8, 12, 0.88) 45%, rgba(7, 8, 12, 0.98) 100%);
+        }
         .anime-card-title {
             font-size: 13px;
-            font-weight: 600;
+            font-weight: 700;
             line-height: 1.3;
+            color: #fff;
             display: -webkit-box;
             -webkit-line-clamp: 2;
             -webkit-box-orient: vertical;
@@ -843,146 +1042,200 @@ if __name__ == "__main__":
         }
         .anime-card-meta {
             font-size: 11px;
-            color: var(--muted);
+            color: var(--accent-2);
+            font-weight: 600;
             margin-top: 4px;
         }
 
         /* Episode Grid */
         .ep-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-            gap: 10px;
-            max-height: 310px;
+            grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+            gap: 12px;
+            max-height: 360px;
             overflow-y: auto;
-            padding-right: 4px;
+            padding: 4px 6px 4px 2px;
             margin-top: 10px;
         }
+        .ep-grid::-webkit-scrollbar { width: 6px; }
+        .ep-grid::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
         .ep-card {
-            background: var(--card-2);
+            position: relative;
+            background: var(--surface-2);
             border: 1px solid var(--border);
-            border-radius: 9px;
+            border-radius: 11px;
             overflow: hidden;
             cursor: pointer;
-            transition: border-color 0.15s ease;
+            transition: all 0.16s ease;
         }
-        .ep-card:hover { border-color: var(--accent); }
+        .ep-card:hover { border-color: rgba(244, 117, 33, 0.6); transform: translateY(-2px); }
         .ep-card.active {
             border-color: var(--accent);
-            background: rgba(244, 117, 33, 0.15);
+            background: rgba(244, 117, 33, 0.14);
+            box-shadow: 0 0 0 1px var(--accent), 0 8px 20px rgba(244, 117, 33, 0.18);
+        }
+        .ep-card.active::after {
+            content: "✓";
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            background: var(--accent);
+            color: #fff;
+            font-size: 13px;
+            font-weight: 800;
+            display: grid;
+            place-items: center;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.4);
         }
         .ep-card img {
             width: 100%;
             aspect-ratio: 16 / 9;
             object-fit: cover;
-            background: #11131a;
             display: block;
+            background: #0d0f17;
         }
-        .ep-card-body { padding: 8px 10px; }
-        .ep-num { font-size: 11px; font-weight: 700; color: var(--accent); }
+        .ep-card-body { padding: 9px 11px; }
+        .ep-num { font-size: 11px; font-weight: 800; color: var(--accent-2); letter-spacing: 0.4px; }
         .ep-title {
             font-size: 12px;
             font-weight: 500;
-            margin-top: 2px;
+            color: var(--text);
+            margin-top: 3px;
             display: -webkit-box;
             -webkit-line-clamp: 2;
             -webkit-box-orient: vertical;
             overflow: hidden;
         }
 
+        /* Chips & Pills */
         .chips { display: flex; flex-wrap: wrap; gap: 8px; }
         .chip {
-            background: var(--card-2);
-            color: var(--text);
+            background: var(--surface-2);
+            color: var(--muted);
             border: 1px solid var(--border);
-            border-radius: 999px;
-            padding: 8px 14px;
+            border-radius: 10px;
+            padding: 9px 15px;
             font-size: 13px;
-            font-weight: 500;
+            font-weight: 600;
             cursor: pointer;
             transition: all 0.15s ease;
             user-select: none;
         }
-        .chip:hover { border-color: var(--accent); }
+        .chip:hover { border-color: var(--border-strong); color: var(--text); }
         .chip.active {
-            background: rgba(244, 117, 33, 0.18);
+            background: rgba(244, 117, 33, 0.16);
             border-color: var(--accent);
-            color: #ffb27d;
+            color: #fff;
+            box-shadow: 0 0 0 1px rgba(244, 117, 33, 0.25);
         }
+
         .title-badge {
             display: inline-flex;
             align-items: center;
-            gap: 8px;
-            background: rgba(244, 117, 33, 0.12);
+            gap: 10px;
+            background: linear-gradient(90deg, rgba(244, 117, 33, 0.16), rgba(244, 117, 33, 0.04));
             border: 1px solid rgba(244, 117, 33, 0.35);
-            color: #ffb27d;
-            padding: 8px 12px;
-            border-radius: 8px;
-            font-size: 14px;
-            font-weight: 600;
-            margin-bottom: 16px;
+            color: #fff;
+            padding: 10px 15px;
+            border-radius: 11px;
+            font-size: 15px;
+            font-weight: 700;
+            margin-bottom: 20px;
         }
+
+        /* Progress Bar */
         .progress-track {
             width: 100%;
-            height: 14px;
-            background: var(--card-2);
+            height: 12px;
+            background: rgba(10, 12, 18, 0.9);
             border-radius: 999px;
             overflow: hidden;
-            margin: 12px 0;
+            margin: 14px 0;
             border: 1px solid var(--border);
         }
         .progress-fill {
             height: 100%;
             width: 0%;
-            background: linear-gradient(90deg, var(--accent), #ff9e44);
+            border-radius: 999px;
+            background: linear-gradient(90deg, var(--accent), var(--accent-2), #fbbf24);
+            background-size: 200% 100%;
+            animation: shimmer 2s linear infinite;
             transition: width 0.3s ease;
         }
+        @keyframes shimmer {
+            0% { background-position: 0% 0%; }
+            100% { background-position: 200% 0%; }
+        }
         .status-line { font-size: 13px; color: var(--muted); word-break: break-word; }
+
         .file-item {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 12px;
-            padding: 12px 14px;
-            background: var(--card-2);
+            gap: 14px;
+            padding: 14px 16px;
+            background: var(--surface-2);
             border: 1px solid var(--border);
-            border-radius: 10px;
-            margin-top: 10px;
+            border-radius: 12px;
+            margin-top: 12px;
             flex-wrap: wrap;
         }
-        .file-meta { font-size: 14px; font-weight: 500; word-break: break-all; }
-        .file-size { font-size: 12px; color: var(--muted); margin-top: 2px; }
+        .file-meta { font-size: 14px; font-weight: 600; word-break: break-all; }
+        .file-size { font-size: 12px; color: var(--accent-2); font-weight: 600; margin-top: 3px; }
         .file-actions { display: flex; gap: 8px; }
+
         .error-box {
-            background: rgba(239, 68, 68, 0.12);
+            background: rgba(239, 68, 68, 0.1);
             border: 1px solid rgba(239, 68, 68, 0.35);
             color: #fca5a5;
-            padding: 12px 14px;
-            border-radius: 9px;
+            padding: 13px 15px;
+            border-radius: 11px;
             font-size: 13px;
             white-space: pre-wrap;
-            margin-top: 12px;
+            margin-top: 14px;
         }
-        .hidden { display: none; }
+        .hidden { display: none !important; }
     </style>
 </head>
 <body>
+
+<nav class="topbar">
+    <div class="topbar-inner">
+        <div class="brand">
+            <div class="brand-logo">▶</div>
+            <span>Crunchyroll Studio</span>
+        </div>
+        <button class="cookie-pill" onclick="toggleCookieDrawer()">
+            <span class="dot"></span>
+            <span>etp-rt Cookie</span>
+        </button>
+    </div>
+</nav>
+
 <div class="wrap">
-    <div class="header">
-        <h1>Crunchyroll Downloader</h1>
-        <p>Search anime with posters, pick an episode or whole season, and download MKV directly</p>
+    <div class="hero">
+        <div class="hero-tag">Direct MKV Studio</div>
+        <h1>Search, Pick &amp; Download Anime</h1>
+        <p>Browse Crunchyroll series with posters, multi-select seasons or episodes, and stream MKV files straight to your browser.</p>
     </div>
 
-    <!-- Search Card -->
+    <!-- Cookie Drawer (collapsible, saved in localStorage) -->
+    <div class="card hidden" id="cookieCard">
+        <div class="field">
+            <label for="etp_rt">Crunchyroll etp-rt Session Cookie</label>
+            <input type="text" class="solo-input" id="etp_rt" placeholder="Paste your etp_rt cookie" value="{{ default_etp_rt }}">
+        </div>
+    </div>
+
+    <!-- Search & URL Card -->
     <div class="card">
         <div class="field">
-            <label for="etp_rt">Crunchyroll etp-rt Cookie</label>
-            <input type="text" id="etp_rt" placeholder="Paste your etp_rt cookie" value="{{ default_etp_rt }}">
-        </div>
-
-        <div class="field">
-            <label for="searchQuery">Search Anime</label>
-            <div class="input-row">
-                <input type="text" id="searchQuery" placeholder="Search e.g. Solo Leveling, One Piece, Demon Slayer..." onkeydown="if(event.key==='Enter') searchAnime()">
+            <label for="searchQuery">Search Anime Catalog</label>
+            <div class="input-group">
+                <input type="text" id="searchQuery" placeholder="Search Solo Leveling, One Piece, Demon Slayer..." onkeydown="if(event.key==='Enter') searchAnime()">
                 <button class="btn btn-primary" id="searchBtn" onclick="searchAnime()">Search</button>
             </div>
         </div>
@@ -990,28 +1243,30 @@ if __name__ == "__main__":
         <div id="searchError" class="error-box hidden"></div>
         <div id="searchResults" class="search-grid hidden"></div>
 
-        <div class="field" style="margin-top:16px; margin-bottom:0;">
+        <div class="field" style="margin-top:18px;">
             <label for="url">Or Paste Direct Crunchyroll URL</label>
-            <div class="input-row">
+            <div class="input-group">
                 <input type="text" id="url" placeholder="https://www.crunchyroll.com/series/... or /watch/...">
                 <button class="btn btn-secondary" id="fetchBtn" onclick="fetchInfo()">Fetch Info</button>
             </div>
         </div>
     </div>
 
-    <!-- Options Card -->
+    <!-- Configuration Studio Card -->
     <div class="card hidden" id="optionsSection">
         <div id="mediaTitle" class="title-badge hidden"></div>
 
         <div class="field hidden" id="seasonField">
-            <label>Season</label>
+            <label>Season(s) — Multi-select</label>
             <div class="chips" id="seasonChips"></div>
         </div>
 
         <div class="field hidden" id="episodeField">
-            <label>Download Scope</label>
-            <div class="chips" style="margin-bottom:8px;">
-                <div class="chip active" id="wholeSeasonChip" onclick="selectWholeSeason()">Download Whole Season</div>
+            <label>Episodes — Multi-select (optional)</label>
+            <div class="chips" style="margin-bottom:10px;">
+                <div class="chip active" id="wholeSeasonChip" onclick="clearEpisodeSelection()">Whole Selected Season(s)</div>
+                <div class="chip" onclick="selectAllLoadedEpisodes()">Select All Shown</div>
+                <div class="chip" onclick="clearEpisodeSelection()">Clear Episodes</div>
             </div>
             <div id="episodesLoading" class="status-line hidden">Loading episodes...</div>
             <div id="episodeGrid" class="ep-grid hidden"></div>
@@ -1020,14 +1275,14 @@ if __name__ == "__main__":
         <div class="field">
             <label>Video Quality</label>
             <div class="chips" id="qualityChips">
-                <div class="chip" data-q="1080p" onclick="selectQuality('1080p')">1080p FHD</div>
+                <div class="chip" data-q="1080p" onclick="selectQuality('1080p')">1080p Full HD</div>
                 <div class="chip" data-q="720p" onclick="selectQuality('720p')">720p HD</div>
                 <div class="chip active" data-q="480p" onclick="selectQuality('480p')">480p SD</div>
             </div>
         </div>
 
         <div class="field">
-            <label>Audio Language(s)</label>
+            <label>Audio Track(s)</label>
             <div class="chips" id="audioChips"></div>
         </div>
 
@@ -1035,11 +1290,11 @@ if __name__ == "__main__":
         <div id="fetchError" class="error-box hidden"></div>
     </div>
 
-    <!-- Progress Card -->
+    <!-- Live Download Deck -->
     <div class="card hidden" id="progressCard">
         <div style="display:flex; justify-content:space-between; align-items:center;">
-            <strong>Download Status</strong>
-            <span id="percentText" style="font-weight:700; color:var(--accent);">0%</span>
+            <strong style="font-size:15px;">Download Telemetry</strong>
+            <span id="percentText" style="font-weight:800; font-variant-numeric:tabular-nums; color:var(--accent-2); font-size:18px;">0%</span>
         </div>
         <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
         <div class="status-line" id="statusText">Starting...</div>
@@ -1074,8 +1329,9 @@ let state = {
     type: "episode",
     seriesUrl: "",
     seasons: [],
-    selectedSeason: "",
-    selectedEpisodeUrl: "",
+    selectedSeasons: [],
+    selectedEpisodeUrls: [],
+    loadedEpisodes: [],
     selectedQuality: "480p",
     selectedAudio: ["ja-JP"],
     taskId: null
@@ -1086,6 +1342,10 @@ if (savedEtp) document.getElementById("etp_rt").value = savedEtp;
 document.getElementById("etp_rt").addEventListener("change", (e) => {
     localStorage.setItem("cr_etp_rt", e.target.value.trim());
 });
+
+function toggleCookieDrawer() {
+    document.getElementById("cookieCard").classList.toggle("hidden");
+}
 
 function formatBytes(bytes) {
     const units = ["B", "KB", "MB", "GB"];
@@ -1158,7 +1418,7 @@ async function searchAnime() {
         data.results.forEach(item => {
             const card = document.createElement("div");
             card.className = "anime-card";
-            const imgHtml = item.poster ? `<img src="${item.poster}" alt="">` : `<div style="aspect-ratio:2/3;background:#11131a;"></div>`;
+            const imgHtml = item.poster ? `<img src="${item.poster}" alt="">` : `<div style="aspect-ratio:2/3;background:#0d0f17;"></div>`;
             const meta = [
                 item.season_count ? `${item.season_count}S` : "",
                 item.episode_count ? `${item.episode_count} Eps` : ""
@@ -1187,12 +1447,45 @@ async function searchAnime() {
     }
 }
 
-function selectWholeSeason() {
-    state.selectedEpisodeUrl = "";
+function updateStartButtonText() {
+    const btn = document.getElementById("startBtn");
+    if (state.type !== "series") {
+        btn.innerText = "Start Download";
+        return;
+    }
+    if (state.selectedEpisodeUrls.length > 0) {
+        btn.innerText = `Download ${state.selectedEpisodeUrls.length} Selected Episode(s)`;
+    } else if (state.selectedSeasons.includes("ALL")) {
+        btn.innerText = "Download All Seasons";
+    } else if (state.selectedSeasons.length > 1) {
+        btn.innerText = `Download ${state.selectedSeasons.length} Selected Seasons (${state.selectedSeasons.map(s => "S" + s).join(", ")})`;
+    } else if (state.selectedSeasons.length === 1) {
+        btn.innerText = `Download Season ${state.selectedSeasons[0]}`;
+    } else {
+        btn.innerText = "Select a Season or Episode";
+    }
+}
+
+function clearEpisodeSelection() {
+    state.selectedEpisodeUrls = [];
     document.getElementById("wholeSeasonChip").classList.add("active");
     document.querySelectorAll("#episodeGrid .ep-card").forEach(el => el.classList.remove("active"));
-    document.getElementById("startBtn").innerText =
-        state.selectedSeason === "ALL" ? "Download All Seasons" : `Download Season ${state.selectedSeason}`;
+    updateStartButtonText();
+}
+
+function selectAllLoadedEpisodes() {
+    state.loadedEpisodes.forEach(ep => {
+        if (!state.selectedEpisodeUrls.includes(ep.url)) {
+            state.selectedEpisodeUrls.push(ep.url);
+        }
+    });
+    document.getElementById("wholeSeasonChip").classList.remove("active");
+    document.querySelectorAll("#episodeGrid .ep-card").forEach(el => {
+        if (state.selectedEpisodeUrls.includes(el.dataset.url)) {
+            el.classList.add("active");
+        }
+    });
+    updateStartButtonText();
 }
 
 async function loadSeasonEpisodes(seasonObj) {
@@ -1209,6 +1502,7 @@ async function loadSeasonEpisodes(seasonObj) {
     epGrid.classList.add("hidden");
     epLoading.classList.remove("hidden");
     epGrid.innerHTML = "";
+    state.loadedEpisodes = [];
 
     try {
         const res = await fetch("/api/season_episodes", {
@@ -1221,27 +1515,37 @@ async function loadSeasonEpisodes(seasonObj) {
         });
         const data = await res.json();
         const eps = data.episodes || [];
+        state.loadedEpisodes = eps;
         if (eps.length) {
             eps.forEach(ep => {
                 const card = document.createElement("div");
-                card.className = "ep-card";
+                const isSel = state.selectedEpisodeUrls.includes(ep.url);
+                card.className = "ep-card" + (isSel ? " active" : "");
+                card.dataset.url = ep.url;
                 const thumb = ep.thumbnail ? `<img src="${ep.thumbnail}" alt="">` : "";
                 card.innerHTML = `
                     ${thumb}
                     <div class="ep-card-body">
-                        <div class="ep-num">Episode ${ep.episode_number}</div>
+                        <div class="ep-num">EPISODE ${ep.episode_number}</div>
                         <div class="ep-title">${ep.title}</div>
                     </div>
                 `;
                 card.onclick = () => {
-                    state.selectedEpisodeUrl = ep.url;
-                    document.getElementById("wholeSeasonChip").classList.remove("active");
-                    document.querySelectorAll("#episodeGrid .ep-card").forEach(el => el.classList.remove("active"));
-                    card.classList.add("active");
+                    if (state.selectedEpisodeUrls.includes(ep.url)) {
+                        state.selectedEpisodeUrls = state.selectedEpisodeUrls.filter(u => u !== ep.url);
+                        card.classList.remove("active");
+                    } else {
+                        state.selectedEpisodeUrls.push(ep.url);
+                        card.classList.add("active");
+                    }
+                    document.getElementById("wholeSeasonChip").classList.toggle(
+                        "active",
+                        state.selectedEpisodeUrls.length === 0
+                    );
                     if (ep.audio_locales && ep.audio_locales.length) {
                         renderAudioChips(ep.audio_locales);
                     }
-                    document.getElementById("startBtn").innerText = `Download Episode ${ep.episode_number}`;
+                    updateStartButtonText();
                 };
                 epGrid.appendChild(card);
             });
@@ -1252,23 +1556,39 @@ async function loadSeasonEpisodes(seasonObj) {
     }
 }
 
-function selectSeason(seasonNum) {
-    state.selectedSeason = seasonNum;
-    state.selectedEpisodeUrl = "";
-    document.querySelectorAll("#seasonChips .chip").forEach(el => {
-        el.classList.toggle("active", el.dataset.s === seasonNum);
-    });
+function toggleSeason(seasonNum) {
     if (seasonNum === "ALL") {
+        state.selectedSeasons = ["ALL"];
+        state.selectedEpisodeUrls = [];
+        document.getElementById("episodeField").classList.add("hidden");
+    } else {
+        state.selectedSeasons = state.selectedSeasons.filter(s => s !== "ALL");
+        if (state.selectedSeasons.includes(seasonNum)) {
+            if (state.selectedSeasons.length > 1) {
+                state.selectedSeasons = state.selectedSeasons.filter(s => s !== seasonNum);
+            }
+        } else {
+            state.selectedSeasons.push(seasonNum);
+        }
+        const matched = state.seasons.find(s => s.season_number === seasonNum);
+        if (matched && state.selectedSeasons.includes(seasonNum)) {
+            loadSeasonEpisodes(matched);
+        }
+    }
+
+    document.querySelectorAll("#seasonChips .chip").forEach(el => {
+        el.classList.toggle("active", state.selectedSeasons.includes(el.dataset.s));
+    });
+
+    if (state.selectedSeasons.includes("ALL")) {
         const allAud = [...new Set(state.seasons.flatMap(s => s.audio_locales || []))];
         renderAudioChips(allAud);
-        document.getElementById("episodeField").classList.add("hidden");
-        document.getElementById("startBtn").innerText = "Download All Seasons";
     } else {
-        const matched = state.seasons.find(s => s.season_number === seasonNum);
-        renderAudioChips(matched ? matched.audio_locales : []);
-        selectWholeSeason();
-        loadSeasonEpisodes(matched);
+        const selObjs = state.seasons.filter(s => state.selectedSeasons.includes(s.season_number));
+        const mergedAud = [...new Set(selObjs.flatMap(s => s.audio_locales || []))];
+        renderAudioChips(mergedAud);
     }
+    updateStartButtonText();
 }
 
 async function fetchInfo() {
@@ -1295,7 +1615,9 @@ async function fetchInfo() {
         state.type = data.type;
         state.seriesUrl = url;
         state.seasons = data.seasons || [];
-        state.selectedEpisodeUrl = "";
+        state.selectedSeasons = [];
+        state.selectedEpisodeUrls = [];
+        state.loadedEpisodes = [];
 
         const titleEl = document.getElementById("mediaTitle");
         if (data.title) {
@@ -1321,7 +1643,7 @@ async function fetchInfo() {
                 chip.dataset.s = s.season_number;
                 const eps = s.episode_count ? ` (${s.episode_count} eps)` : "";
                 chip.innerText = `S${s.season_number}: ${s.title}${eps}`;
-                chip.onclick = () => selectSeason(s.season_number);
+                chip.onclick = () => toggleSeason(s.season_number);
                 seasonChips.appendChild(chip);
             });
 
@@ -1330,16 +1652,15 @@ async function fetchInfo() {
                 allChip.className = "chip";
                 allChip.dataset.s = "ALL";
                 allChip.innerText = "All Seasons";
-                allChip.onclick = () => selectSeason("ALL");
+                allChip.onclick = () => toggleSeason("ALL");
                 seasonChips.appendChild(allChip);
             }
-            selectSeason(seasonsList[0].season_number);
+            toggleSeason(seasonsList[0].season_number);
         } else {
             seasonField.classList.add("hidden");
             document.getElementById("episodeField").classList.add("hidden");
-            state.selectedSeason = "";
             renderAudioChips(data.audio_locales || []);
-            document.getElementById("startBtn").innerText = "Start Download";
+            updateStartButtonText();
         }
 
         document.getElementById("optionsSection").classList.remove("hidden");
@@ -1358,9 +1679,6 @@ async function startDownload() {
     startBtn.disabled = true;
     startBtn.innerText = "Downloading...";
 
-    const targetUrl = state.selectedEpisodeUrl || document.getElementById("url").value.trim();
-    const targetSeason = state.selectedEpisodeUrl ? "" : state.selectedSeason;
-
     document.getElementById("progressCard").classList.remove("hidden");
     document.getElementById("filesList").innerHTML = "";
     document.getElementById("logsBox").classList.add("hidden");
@@ -1372,10 +1690,11 @@ async function startDownload() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-            url: targetUrl,
+            url: document.getElementById("url").value.trim(),
+            urls: state.selectedEpisodeUrls,
             etp_rt: document.getElementById("etp_rt").value.trim(),
             quality: state.selectedQuality,
-            season: targetSeason,
+            seasons: state.selectedEpisodeUrls.length ? [] : state.selectedSeasons,
             audio_langs: state.selectedAudio
         })
     });
