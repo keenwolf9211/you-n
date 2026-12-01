@@ -552,6 +552,9 @@ def _run_download(task_id: str, commands: list[list[str]]) -> None:
     total_cmds = len(commands)
     try:
         for cmd_idx, command in enumerate(commands, start=1):
+            if cmd_idx > 1:
+                task["status"] = f"[{cmd_idx}/{total_cmds}] Waiting 20s to avoid Crunchyroll stream limit..."
+                time.sleep(20)
             prefix = f"[{cmd_idx}/{total_cmds}] " if total_cmds > 1 else ""
             task["status"] = f"{prefix}Starting..."
             process = subprocess.Popen(
@@ -675,24 +678,27 @@ def start_download():
                     quality,
                     "--audio-lang",
                     audio_arg,
+                    "--download-delay",
+                    "30s",
                     "--season",
                     s_num,
                 ]
             )
     else:
-        commands.append(
-            [
-                BINARY,
-                "--url",
-                url,
-                "--etp-rt",
-                etp_rt,
-                "--video-quality",
-                quality,
-                "--audio-lang",
-                audio_arg,
-            ]
-        )
+        cmd = [
+            BINARY,
+            "--url",
+            url,
+            "--etp-rt",
+            etp_rt,
+            "--video-quality",
+            quality,
+            "--audio-lang",
+            audio_arg,
+        ]
+        if "/series/" in url:
+            cmd.extend(["--download-delay", "30s"])
+        commands.append(cmd)
 
     task_id = uuid.uuid4().hex[:12]
     download_tasks[task_id] = {
