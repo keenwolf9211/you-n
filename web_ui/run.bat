@@ -45,27 +45,30 @@ if errorlevel 1 (
 )
 
 :: 3. Check / Download FFmpeg
-if not exist "ffmpeg.exe" if not exist "..\ffmpeg.exe" (
-    echo [3/6] Downloading FFmpeg for Windows...
-    curl -L -s -o ffmpeg.zip "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-    if exist "ffmpeg.zip" (
-        python -c "import zipfile, shutil, pathlib; zipfile.ZipFile('ffmpeg.zip').extractall('ffmpeg_tmp'); exes = list(pathlib.Path('ffmpeg_tmp').rglob('ffmpeg.exe')); exes and shutil.copy2(exes[0], 'ffmpeg.exe')"
-        del /f /q "ffmpeg.zip"
-    )
-    if exist "ffmpeg_tmp" rmdir /s /q "ffmpeg_tmp"
-) else (
-    echo [3/6] ffmpeg.exe is already present.
-)
+if exist "ffmpeg.exe" goto :ffmpeg_ok
+if exist "..\ffmpeg.exe" goto :ffmpeg_ok
+echo [3/6] Downloading FFmpeg for Windows...
+curl -L -s -o ffmpeg.zip "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+if exist "ffmpeg.zip" python -c "import zipfile, shutil, pathlib; zipfile.ZipFile('ffmpeg.zip').extractall('ffmpeg_tmp'); exes = list(pathlib.Path('ffmpeg_tmp').rglob('ffmpeg.exe')); exes and shutil.copy2(exes[0], 'ffmpeg.exe')"
+if exist "ffmpeg.zip" del /f /q "ffmpeg.zip"
+if exist "ffmpeg_tmp" rmdir /s /q "ffmpeg_tmp"
+goto :ffmpeg_done
+:ffmpeg_ok
+echo [3/6] ffmpeg.exe is already present.
+:ffmpeg_done
 
 :: 4. Check / Download Crunchyroll Downloader
-if not exist "crunchyroll-downloader.exe" if not exist "..\crunchyroll-downloader.exe" (
-    echo [4/6] Downloading crunchyroll-downloader.exe...
-    python -c "import json, re, shutil, urllib.request, zipfile, pathlib; req = urllib.request.Request('https://api.github.com/repos/CuteTenshii/crunchyroll-downloader/releases/latest', headers={'User-Agent':'Mozilla/5.0'}); rel = json.loads(urllib.request.urlopen(req, timeout=20).read()); assets = [a for a in rel.get('assets', []) if re.search(r'windows|win64|win', a['name'], re.I) and re.search(r'\.(exe|zip)$', a['name'], re.I)]; url = assets[0]['browser_download_url'] if assets else ''; name = assets[0]['name'] if assets else ''; url and urllib.request.urlretrieve(url, 'cr_asset'); name.lower().endswith('.zip') and (zipfile.ZipFile('cr_asset').extractall('cr_tmp'), shutil.copy2(list(pathlib.Path('cr_tmp').rglob('*.exe'))[0], 'crunchyroll-downloader.exe')) if url else None; (not name.lower().endswith('.zip') and url) and shutil.move('cr_asset', 'crunchyroll-downloader.exe')"
-    if exist "cr_asset" del /f /q "cr_asset"
-    if exist "cr_tmp" rmdir /s /q "cr_tmp"
-) else (
-    echo [4/6] crunchyroll-downloader.exe is already present.
-)
+if exist "crunchyroll-downloader.exe" goto :crdl_ok
+if exist "..\crunchyroll-downloader.exe" goto :crdl_ok
+echo [4/6] Downloading crunchyroll-downloader.exe...
+python -c "import re, shutil, urllib.request, zipfile, pathlib; h={'User-Agent':'Mozilla/5.0'}; r=urllib.request.urlopen(urllib.request.Request('https://github.com/CuteTenshii/crunchyroll-downloader/releases/latest', headers=h), timeout=20); tag=r.geturl().rstrip('/').split('/')[-1]; html=urllib.request.urlopen(urllib.request.Request('https://github.com/CuteTenshii/crunchyroll-downloader/releases/expanded_assets/'+tag, headers=h), timeout=20).read().decode('utf-8','ignore'); m=re.findall(r'href=\x22(/CuteTenshii/crunchyroll-downloader/releases/download/[^\x22]+)\x22', html); w=[u for u in m if re.search(r'windows|win64|win', u, re.I) and re.search(r'\.(exe|zip)$', u, re.I)]; url='https://github.com'+w[0] if w else ''; print('Asset:', url); url and urllib.request.urlretrieve(url, 'cr_asset'); url.lower().endswith('.zip') and (zipfile.ZipFile('cr_asset').extractall('cr_tmp'), shutil.copy2(list(pathlib.Path('cr_tmp').rglob('*.exe'))[0], 'crunchyroll-downloader.exe')) if url else None; (not url.lower().endswith('.zip') and url) and shutil.move('cr_asset', 'crunchyroll-downloader.exe')"
+if exist "cr_asset" del /f /q "cr_asset"
+if exist "cr_tmp" rmdir /s /q "cr_tmp"
+if not exist "crunchyroll-downloader.exe" echo [WARNING] Failed to download crunchyroll-downloader.exe!
+goto :crdl_done
+:crdl_ok
+echo [4/6] crunchyroll-downloader.exe is already present.
+:crdl_done
 
 :: 5. Check / Download Cloudflared (for accessing RDP web UI from your PC)
 if not exist "cloudflared.exe" (
@@ -171,7 +174,16 @@ DEFAULT_ETP_RT = os.environ.get("ETP_RT", "a0e7be44-6fb0-4d02-91fa-499a174cf488"
 BASE_DIR = Path(__file__).resolve().parent
 # Look for binary in web_ui/ first, then parent folder
 _BIN_NAME = "crunchyroll-downloader.exe" if os.name == "nt" else "crunchyroll-downloader"
-BINARY = str(BASE_DIR / _BIN_NAME if (BASE_DIR / _BIN_NAME).exists() else BASE_DIR.parent / _BIN_NAME)
+
+
+def _get_binary() -> str:
+    local = BASE_DIR / _BIN_NAME
+    if local.exists():
+        return str(local)
+    parent = BASE_DIR.parent / _BIN_NAME
+    if parent.exists():
+        return str(parent)
+    return str(local)
 CR_BASIC_AUTH = "Basic bm9haWhkZXZtXzZpeWcwYThsMHE6"
 
 download_tasks: dict[str, dict[str, Any]] = {}
@@ -367,7 +379,7 @@ def search_anime():
 
     api_url = (
         "https://www.crunchyroll.com/content/v2/discover/search"
-        f"?q={urllib.parse.quote(query)}&n=12&type=series&ratings=true&locale=en-US"
+        f"?q={urllib.parse.quote(query)}&n=16&type=series,movie_listing&ratings=true&locale=en-US"
     )
     status, body = _http_request("GET", api_url, headers={"Authorization": f"Bearer {token}"})
     if status != 200:
@@ -376,19 +388,22 @@ def search_anime():
     results = []
     for group in body.get("data") or []:
         for item in group.get("items") or []:
-            if item.get("type") not in ("series", None):
+            item_type = item.get("type")
+            if item_type not in ("series", "movie_listing", None):
                 continue
             sid = item.get("id") or ""
             slug = item.get("slug_title") or "series"
             meta = item.get("series_metadata") or {}
+            is_film = item_type == "movie_listing"
             results.append(
                 {
                     "id": sid,
+                    "type": "film" if is_film else "series",
                     "title": item.get("title") or "",
                     "url": f"https://www.crunchyroll.com/series/{sid}/{slug}",
                     "poster": _pick_image(item.get("images") or {}, "poster_tall", 360),
-                    "season_count": meta.get("season_count") or 0,
-                    "episode_count": meta.get("episode_count") or 0,
+                    "season_count": 0 if is_film else (meta.get("season_count") or 0),
+                    "episode_count": 0 if is_film else (meta.get("episode_count") or 0),
                 }
             )
     return jsonify({"results": results})
@@ -488,11 +503,56 @@ def fetch_info():
                     else 999
                 )
 
+            # Fallback for anime films / movie_listings under /series/{id}/...
+            if not seasons_out:
+                movies_url = (
+                    f"https://www.crunchyroll.com/content/v2/cms/movie_listings/{series_id}/movies"
+                    "?preferred_audio_language=ja-JP&locale=en-US"
+                )
+                m_status, m_body = _http_request(
+                    "GET", movies_url, headers={"Authorization": f"Bearer {token}"}
+                )
+                if m_status == 200 and m_body.get("data"):
+                    movies_out = []
+                    film_aud: list[str] = []
+                    for mv in m_body["data"]:
+                        mv_id = mv.get("id") or ""
+                        mv_slug = mv.get("slug_title") or "movie"
+                        mv_title = mv.get("title") or title or "Film"
+                        if not title:
+                            title = mv_title
+                        versions = mv.get("versions") or []
+                        mv_aud = [v.get("audio_locale") for v in versions if v.get("audio_locale")]
+                        if not mv_aud and mv.get("audio_locale"):
+                            mv_aud = [mv["audio_locale"]]
+                        for a in mv_aud:
+                            if a not in film_aud:
+                                film_aud.append(a)
+                        movies_out.append(
+                            {
+                                "id": mv_id,
+                                "title": mv_title,
+                                "url": f"https://www.crunchyroll.com/watch/{mv_id}/{mv_slug}",
+                                "thumbnail": _pick_image(mv.get("images") or {}, "thumbnail", 320),
+                                "audio_locales": list(dict.fromkeys(mv_aud)),
+                            }
+                        )
+                    return jsonify(
+                        {
+                            "type": "film",
+                            "title": title,
+                            "seasons": [],
+                            "movies": movies_out,
+                            "audio_locales": film_aud,
+                        }
+                    )
+
         return jsonify(
             {
-                "type": "series",
+                "type": "series" if seasons_out else "film",
                 "title": title,
                 "seasons": seasons_out,
+                "movies": [],
                 "audio_locales": [],
             }
         )
@@ -559,19 +619,25 @@ def _run_download(task_id: str, commands: list[list[str]]) -> None:
             task["status"] = f"{prefix}Starting..."
             process = subprocess.Popen(
                 command,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
+                bufsize=0,
                 cwd=str(BASE_DIR),
                 env=sub_env,
             )
+            task["process"] = process
             assert process.stdout is not None
-            for line in process.stdout:
-                for part in re.split(r"[\r\n]+", line):
-                    part = part.strip()
+            buf = ""
+            while True:
+                chunk = process.stdout.read(512)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                parts = re.split(r"[\r\n]+", buf)
+                buf = parts[-1]
+                for part in parts[:-1]:
+                    part = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", part).strip()
                     if not part:
                         continue
                     task["status"] = f"{prefix}{part[:185]}"
@@ -581,7 +647,17 @@ def _run_download(task_id: str, commands: list[list[str]]) -> None:
                         item_pct = float(match.group(1))
                         overall_pct = ((cmd_idx - 1) * 100.0 + item_pct) / total_cmds
                         task["percent"] = round(overall_pct)
+                        if round(item_pct) >= 100 and "mux" not in part.lower():
+                            task["status"] = f"{prefix}Finalizing / muxing MKV (ffmpeg)..."
+            if buf.strip():
+                last_p = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", buf).strip()
+                if last_p:
+                    task["status"] = f"{prefix}{last_p[:185]}"
+                    recent_lines.append(f"{prefix}{last_p[:185]}")
             process.wait()
+            if task.get("cancelled"):
+                task["status"] = "Download cancelled."
+                return
 
             if process.returncode != 0:
                 task["status"] = f"{prefix}Downloader failed (exit code {process.returncode})."
@@ -644,17 +720,18 @@ def start_download():
     else:
         audio_arg = str(audio_langs).strip() or "ja-JP"
 
+    binary_path = _get_binary()
     if not urls and "crunchyroll.com" not in url:
         return jsonify({"error": "Invalid Crunchyroll URL."}), 400
-    if not os.path.exists(BINARY):
-        return jsonify({"error": f"Downloader binary not found at {BINARY}"}), 500
+    if not os.path.exists(binary_path):
+        return jsonify({"error": f"Downloader binary not found at {binary_path}"}), 500
 
     commands: list[list[str]] = []
     if urls:
         for ep_url in urls:
             commands.append(
                 [
-                    BINARY,
+                    binary_path,
                     "--url",
                     ep_url,
                     "--etp-rt",
@@ -669,7 +746,7 @@ def start_download():
         for s_num in seasons:
             commands.append(
                 [
-                    BINARY,
+                    binary_path,
                     "--url",
                     url,
                     "--etp-rt",
@@ -686,7 +763,7 @@ def start_download():
             )
     else:
         cmd = [
-            BINARY,
+            binary_path,
             "--url",
             url,
             "--etp-rt",
@@ -712,6 +789,21 @@ def start_download():
     thread = threading.Thread(target=_run_download, args=(task_id, commands), daemon=True)
     thread.start()
     return jsonify({"task_id": task_id})
+
+
+@app.route("/api/cancel/<task_id>", methods=["POST"])
+def cancel_download(task_id: str):
+    task = download_tasks.get(task_id)
+    if not task:
+        return jsonify({"error": "Task not found"}), 404
+    task["cancelled"] = True
+    proc = task.get("process")
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return jsonify({"cancelled": True})
 
 
 @app.route("/api/progress/<task_id>", methods=["GET"])
@@ -1298,9 +1390,12 @@ if __name__ == "__main__":
 
     <!-- Live Download Deck -->
     <div class="card hidden" id="progressCard">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
             <strong style="font-size:15px;">Download Telemetry</strong>
-            <span id="percentText" style="font-weight:800; font-variant-numeric:tabular-nums; color:var(--accent-2); font-size:18px;">0%</span>
+            <div style="display:flex; align-items:center; gap:12px;">
+                <button class="btn btn-danger" id="cancelBtn" style="padding:6px 12px; font-size:12px;" onclick="cancelDownload()">Stop</button>
+                <span id="percentText" style="font-weight:800; font-variant-numeric:tabular-nums; color:var(--accent-2); font-size:18px;">0%</span>
+            </div>
         </div>
         <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
         <div class="status-line" id="statusText">Starting...</div>
@@ -1425,10 +1520,12 @@ async function searchAnime() {
             const card = document.createElement("div");
             card.className = "anime-card";
             const imgHtml = item.poster ? `<img src="${item.poster}" alt="">` : `<div style="aspect-ratio:2/3;background:#0d0f17;"></div>`;
-            const meta = [
-                item.season_count ? `${item.season_count}S` : "",
-                item.episode_count ? `${item.episode_count} Eps` : ""
-            ].filter(Boolean).join(" • ");
+            const meta = item.type === "film"
+                ? "Film / Movie"
+                : [
+                    item.season_count ? `${item.season_count}S` : "",
+                    item.episode_count ? `${item.episode_count} Eps` : ""
+                ].filter(Boolean).join(" • ");
             card.innerHTML = `
                 ${imgHtml}
                 <div class="anime-card-body">
@@ -1627,7 +1724,8 @@ async function fetchInfo() {
 
         const titleEl = document.getElementById("mediaTitle");
         if (data.title) {
-            titleEl.innerText = (data.type === "series" ? "Series: " : "Episode: ") + data.title;
+            const labelPrefix = data.type === "series" ? "Series: " : (data.type === "film" ? "Film: " : "Episode: ");
+            titleEl.innerText = labelPrefix + data.title;
             titleEl.classList.remove("hidden");
         } else {
             titleEl.classList.add("hidden");
@@ -1637,11 +1735,9 @@ async function fetchInfo() {
         const seasonChips = document.getElementById("seasonChips");
         seasonChips.innerHTML = "";
 
-        if (data.type === "series") {
+        if (data.type === "series" && state.seasons.length > 0) {
             seasonField.classList.remove("hidden");
-            const seasonsList = state.seasons.length
-                ? state.seasons
-                : [{ season_id: "", season_number: "1", title: "Season 1", episode_count: 0, audio_locales: [] }];
+            const seasonsList = state.seasons;
 
             seasonsList.forEach(s => {
                 const chip = document.createElement("div");
@@ -1665,6 +1761,9 @@ async function fetchInfo() {
         } else {
             seasonField.classList.add("hidden");
             document.getElementById("episodeField").classList.add("hidden");
+            if (data.movies && data.movies.length === 1 && data.movies[0].url) {
+                state.selectedEpisodeUrls = [data.movies[0].url];
+            }
             renderAudioChips(data.audio_locales || []);
             updateStartButtonText();
         }
@@ -1686,6 +1785,8 @@ async function startDownload() {
     startBtn.innerText = "Downloading...";
 
     document.getElementById("progressCard").classList.remove("hidden");
+    document.getElementById("cancelBtn").classList.remove("hidden");
+    document.getElementById("cancelBtn").disabled = false;
     document.getElementById("filesList").innerHTML = "";
     document.getElementById("logsBox").classList.add("hidden");
     document.getElementById("progressFill").style.width = "0%";
@@ -1715,6 +1816,12 @@ async function startDownload() {
     pollProgress(prevText);
 }
 
+async function cancelDownload() {
+    if (!state.taskId) return;
+    document.getElementById("cancelBtn").disabled = true;
+    await fetch(`/api/cancel/${state.taskId}`, { method: "POST" });
+}
+
 async function deleteFile(idx, rowId) {
     await fetch(`/api/delete/${state.taskId}/${idx}`, { method: "POST" });
     const row = document.getElementById(rowId);
@@ -1722,47 +1829,52 @@ async function deleteFile(idx, rowId) {
 }
 
 async function pollProgress(btnLabel) {
-    const res = await fetch(`/api/progress/${state.taskId}`);
-    const data = await res.json();
+    try {
+        const res = await fetch(`/api/progress/${state.taskId}`);
+        const data = await res.json();
 
-    document.getElementById("statusText").innerText = data.status || "";
-    if (data.percent !== undefined && data.percent !== null) {
-        document.getElementById("progressFill").style.width = data.percent + "%";
-        document.getElementById("percentText").innerText = data.percent + "%";
-    }
-
-    if (data.done) {
-        const startBtn = document.getElementById("startBtn");
-        startBtn.disabled = false;
-        startBtn.innerText = btnLabel || "Start Download";
-
-        if (data.success && data.files && data.files.length) {
-            const list = document.getElementById("filesList");
-            list.innerHTML = "";
-            data.files.forEach(f => {
-                const rowId = `file-row-${f.index}`;
-                const item = document.createElement("div");
-                item.className = "file-item";
-                item.id = rowId;
-                item.innerHTML = `
-                    <div>
-                        <div class="file-meta">${f.name}</div>
-                        <div class="file-size">${formatBytes(f.size)}</div>
-                    </div>
-                    <div class="file-actions">
-                        <a class="btn btn-success" href="/download/${state.taskId}/${f.index}">Download MKV</a>
-                        <button class="btn btn-danger" onclick="deleteFile(${f.index}, '${rowId}')">Delete</button>
-                    </div>
-                `;
-                list.appendChild(item);
-            });
-        } else if (data.logs) {
-            const logsBox = document.getElementById("logsBox");
-            logsBox.innerText = data.logs;
-            logsBox.classList.remove("hidden");
+        document.getElementById("statusText").innerText = data.status || "";
+        if (data.percent !== undefined && data.percent !== null) {
+            document.getElementById("progressFill").style.width = data.percent + "%";
+            document.getElementById("percentText").innerText = data.percent + "%";
         }
-    } else {
-        setTimeout(() => pollProgress(btnLabel), 1000);
+
+        if (data.done) {
+            const startBtn = document.getElementById("startBtn");
+            startBtn.disabled = false;
+            startBtn.innerText = btnLabel || "Start Download";
+            document.getElementById("cancelBtn").classList.add("hidden");
+
+            if (data.success && data.files && data.files.length) {
+                const list = document.getElementById("filesList");
+                list.innerHTML = "";
+                data.files.forEach(f => {
+                    const rowId = `file-row-${f.index}`;
+                    const item = document.createElement("div");
+                    item.className = "file-item";
+                    item.id = rowId;
+                    item.innerHTML = `
+                        <div>
+                            <div class="file-meta">${f.name}</div>
+                            <div class="file-size">${formatBytes(f.size)}</div>
+                        </div>
+                        <div class="file-actions">
+                            <a class="btn btn-success" href="/download/${state.taskId}/${f.index}">Download MKV</a>
+                            <button class="btn btn-danger" onclick="deleteFile(${f.index}, '${rowId}')">Delete</button>
+                        </div>
+                    `;
+                    list.appendChild(item);
+                });
+            } else if (data.logs) {
+                const logsBox = document.getElementById("logsBox");
+                logsBox.innerText = data.logs;
+                logsBox.classList.remove("hidden");
+            }
+        } else {
+            setTimeout(() => pollProgress(btnLabel), 1000);
+        }
+    } catch (err) {
+        setTimeout(() => pollProgress(btnLabel), 2000);
     }
 }
 </script>
