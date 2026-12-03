@@ -119,7 +119,7 @@ echo Starting Flask Web Server on port 5000...
 if not "%AUTO_START%"=="1" goto :interactive_mode
 
 start "Crunchyroll Web UI" /b cmd /c "python app.py > web_ui.log 2>&1"
-timeout /t 3 /nobreak >nul
+python -c "import time; time.sleep(3)"
 if not exist "cloudflared.exe" exit /b 0
 del /f /q "cloudflared.log" >nul 2>&1
 start "Cloudflare Tunnel" /b cmd /c "cloudflared.exe tunnel --url http://localhost:5000 --logfile cloudflared.log"
@@ -128,7 +128,7 @@ exit /b 0
 
 :interactive_mode
 start "Crunchyroll Web UI" /min cmd /c "python app.py"
-timeout /t 2 /nobreak >nul
+python -c "import time; time.sleep(2)"
 if not exist "cloudflared.exe" (
     echo [WARNING] cloudflared.exe not found. Open http://localhost:5000 or http://YOUR_RDP_IP:5000
     pause
